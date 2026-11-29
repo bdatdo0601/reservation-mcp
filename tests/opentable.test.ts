@@ -504,4 +504,51 @@ describe("OpenTableAdapter (recorded fixtures)", () => {
     ).rejects.toMatchObject({ code: "CHALLENGE_REQUIRED" });
     expect(browseCalls).toBe(1);
   });
+
+  it("sends Jersey City geo coordinates to /s? and picks full search results over 1-item recentlyViewed", async () => {
+    let capturedPath = "";
+    const cdp = createMockCdp((pathOrUrl) => {
+      capturedPath = pathOrUrl;
+      return {
+        status: 200,
+        contentType: "text/html",
+        url: `https://www.opentable.com${pathOrUrl}`,
+        bodyText: `<script id="initial-state" type="application/json">${JSON.stringify({
+          recentlyViewed: {
+            restaurants: [{ restaurantId: 99999, name: "Unrelated Pinned Spot" }],
+          },
+          multiSearch: {
+            restaurants: [
+              { restaurantId: 1001, name: "Hot Pot Spot A", neighborhood: { name: "Jersey City" } },
+              { restaurantId: 1002, name: "Hot Pot Spot B", neighborhood: { name: "Hoboken" } },
+            ],
+          },
+        })}</script>`,
+      };
+    });
+
+    const adapter = new OpenTableAdapter(
+      new OpenTableClient({
+        baseUrl: "https://www.opentable.com",
+        cdpSession: cdp,
+        rateLimiter: new TokenBucketRateLimiter({ maxPerMinute: 30 }),
+      }),
+      "handoff",
+    );
+
+    const results = await adapter.searchRestaurants({
+      query: "hot pot",
+      location: "Jersey City",
+    });
+
+    const url = new URL(`https://www.opentable.com${capturedPath}`);
+    expect(url.pathname).toBe("/s");
+    expect(url.searchParams.get("term")).toBe("hot pot");
+    expect(url.searchParams.get("latitude")).toBe("40.7178");
+    expect(url.searchParams.get("longitude")).toBe("-74.0431");
+    expect(url.searchParams.get("shouldUseLatLongSearch")).toBe("true");
+
+    expect(results).toHaveLength(2);
+    expect(results.map((r) => r.name)).toEqual(["Hot Pot Spot A", "Hot Pot Spot B"]);
+  });
 });

@@ -404,7 +404,7 @@ export class PlaywrightCdpSession implements OpenTableCdpSession {
           );
         }
         await Promise.race(waitPromises);
-        await new Promise((r) => setTimeout(r, 300));
+        await new Promise((r) => setTimeout(r, 800));
       }
 
       const html = await tempPage.content();
@@ -421,11 +421,17 @@ export class PlaywrightCdpSession implements OpenTableCdpSession {
           }> = [];
           const seenKeys = new Set<string>();
 
-          const cards = Array.from(
+          const cardEls = Array.from(
             document.querySelectorAll(
-              '[data-rid], [data-restaurant-id], [data-test*="restaurant-card"], a[href*="/r/"], a[href*="/restaurant/profile/"]',
+              '[data-test*="restaurant-card"], [data-rid], [data-restaurant-id]',
             ),
           );
+          const cards =
+            cardEls.length > 0
+              ? cardEls
+              : Array.from(
+                  document.querySelectorAll('a[href*="/r/"], a[href*="/restaurant/profile/"]'),
+                );
           for (const el of cards) {
             const linkEl =
               el.tagName === "A"

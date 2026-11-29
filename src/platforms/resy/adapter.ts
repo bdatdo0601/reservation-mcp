@@ -13,11 +13,8 @@ import {
   type StoredPreviewPayload,
   type TimeSlot,
 } from "../types.js";
-import {
-  resolveLocationCoordinatesDetailed,
-  type ResyClient,
-  type ResyVenueSlot,
-} from "./client.js";
+import { expandCompoundQuery, resolveLocationCoordinatesDetailed } from "../geo.js";
+import type { ResyClient, ResyVenueSlot } from "./client.js";
 
 function formatPriceRange(priceRange?: number): string | undefined {
   if (!priceRange || priceRange < 1) return undefined;
@@ -64,27 +61,6 @@ function normalizeSlot(slot: ResyVenueSlot): TimeSlot | null {
 function defaultSearchDate(): string {
   const d = new Date(Date.now() + 24 * 60 * 60 * 1000);
   return d.toISOString().slice(0, 10);
-}
-
-const COMPOUND_QUERY_VARIANTS: Record<string, string> = {
-  hotpot: "hot pot",
-  dimsum: "dim sum",
-  kbbq: "korean bbq",
-  koreanbbq: "korean bbq",
-  icecream: "ice cream",
-};
-
-function expandCompoundQuery(query: string): string | undefined {
-  let changed = false;
-  const expanded = query.replace(/\b([a-zA-Z]+)\b/g, (word) => {
-    const replacement = COMPOUND_QUERY_VARIANTS[word.toLowerCase()];
-    if (replacement) {
-      changed = true;
-      return replacement;
-    }
-    return word;
-  });
-  return changed ? expanded : undefined;
 }
 
 export class ResyAdapter implements PlatformAdapter {

@@ -1,4 +1,5 @@
 import { ReservationError } from "../../errors.js";
+import { expandCompoundQuery, resolveLocationCoordinatesDetailed } from "../geo.js";
 import {
   formatRestaurantId,
   type AvailabilityInput,
@@ -128,6 +129,37 @@ function findArrayByKeys(root: unknown, keys: string[], maxDepth = 5): unknown[]
   return [];
 }
 
+function isRestaurantLikeItem(val: unknown): boolean {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  const rec = val as Record<string, unknown>;
+  const hasName = typeof rec.name === "string" && rec.name.trim().length > 0;
+  const hasId =
+    rec.rid !== undefined || rec.restaurantId !== undefined || rec.id !== undefined;
+  return hasName && hasId;
+}
+
+function findBestRestaurantArray(root: unknown, maxDepth = 7): OpenTableAutocompleteItem[] {
+  let best: OpenTableAutocompleteItem[] = [];
+
+  const visit = (node: unknown, depth: number) => {
+    if (!node || typeof node !== "object" || depth < 0) return;
+    if (Array.isArray(node)) {
+      if (node.length > best.length && node.some(isRestaurantLikeItem)) {
+        best = node as OpenTableAutocompleteItem[];
+      }
+      return;
+    }
+    for (const val of Object.values(node as Record<string, unknown>)) {
+      if (val && typeof val === "object") {
+        visit(val, depth - 1);
+      }
+    }
+  };
+
+  visit(root, maxDepth);
+  return best;
+}
+
 export class OpenTableAdapter implements PlatformAdapter {
   readonly platform = "opentable" as const;
 
@@ -217,146 +249,154 @@ export class OpenTableAdapter implements PlatformAdapter {
   }
 
   async searchRestaurants(input: SearchInput): Promise<Restaurant[]> {
-    const rawQueryText = input.location
-      ? `${input.query} ${input.location}`.trim()
-      : input.query;
-    const queryText = rawQueryText.replace(/,/g, " ").replace(/\s+/g, " ").trim();
+    const coords = resolveLocationCoordinatesDetailed(input.location);
 
-    const searchParams = new URLSearchParams({
-      term: queryText,
-      covers: String(input.partySize ?? 2),
-    });
-    if (input.date) {
-      searchParams.set("dateTime", `${input.date}T19:00`);
-    }
+    const runSingleSearch = async (queryStr: string): Promise<Restaurant[]> => {
+      const cleanQuery = queryStr.replace(/,/g, " ").replace(/\s+/g, " ").trim();
+      const searchParams = new URLSearchParams({
+        covers: String(input.partySize ?? 2),
+      });
 
-    const ssrPath = `/s?${searchParams.toString()}`;
-    const bookingUrl = `${this.client.getBaseUrl()}${ssrPath}`;
-    const ssr = await this.client.fetchSsrPage(ssrPath, bookingUrl);
-
-    const extractFromHtmlAndState = (
-      state: Record<string, unknown> | null,
-      html: string,
-    ): Restaurant[] => {
-      if (state) {
-        const stateItems = findArrayByKeys(state, [
-          "restaurants",
-          "searchResults",
-          "results",
-          "hits",
-        ]) as OpenTableAutocompleteItem[];
-        const normalized = this.normalizeSearchItems(stateItems);
-        if (normalized.length > 0) {
-          return normalized;
-        }
+      if (coords.matched) {
+        searchParams.set("term", cleanQuery);
+        searchParams.set("latitude", String(coords.lat));
+        searchParams.set("longitude", String(coords.lng));
+        searchParams.set("shouldUseLatLongSearch", "true");
+      } else {
+        const combined = input.location
+          ? `${cleanQuery} ${input.location}`.replace(/,/g, " ").replace(/\s+/g, " ").trim()
+          : cleanQuery;
+        searchParams.set("term", combined);
       }
 
-      const jsonLdItems = extractJsonLdRestaurants(html);
-      if (jsonLdItems.length > 0) {
-        const mapped = jsonLdItems
-          .filter((item) => item.rid || item.url)
-          .map((item) => {
-            const rawId = item.rid ?? item.url ?? item.name;
-            return {
-              id: formatRestaurantId("opentable", rawId),
-              platform: "opentable" as const,
-              raw_id: String(rawId),
-              name: item.name,
-              neighborhood: item.neighborhood,
-              cuisine: item.cuisine,
-              price_range: item.priceRange,
-              rating: item.rating,
-              url: item.url,
-            };
-          });
-        if (mapped.length > 0) return mapped;
+      if (input.date) {
+        searchParams.set("dateTime", `${input.date}T19:00`);
       }
-      return [];
-    };
 
-    const ssrMatches = extractFromHtmlAndState(ssr.state, ssr.html);
-    if (ssrMatches.length > 0) {
-      return ssrMatches;
-    }
+      const ssrPath = `/s?${searchParams.toString()}`;
+      const bookingUrl = `${this.client.getBaseUrl()}${ssrPath}`;
+      const ssr = await this.client.fetchSsrPage(ssrPath, bookingUrl);
 
-    if (this.client.hasBrowseAndCapture()) {
-      const captured = await this.client.browseAndCapture(
-        ssrPath,
-        {
-          matchGqlOps: ["MultiSearch", "RestaurantsSearch", "Autocomplete"],
-          waitSelector:
-            'a[href*="/r/"], a[href*="/restaurant/profile/"], [data-rid], [data-restaurant-id]',
-        },
-        bookingUrl,
-      );
-
-      for (const gql of captured.capturedGql) {
-        if (gql.data && typeof gql.data === "object") {
-          const items = findArrayByKeys(gql.data, [
-            "restaurants",
-            "autocomplete",
-            "autocompleteResults",
-            "searchResults",
-            "results",
-            "hits",
-          ]) as OpenTableAutocompleteItem[];
-          const normalized = this.normalizeSearchItems(items);
+      const extractFromHtmlAndState = (
+        state: Record<string, unknown> | null,
+        html: string,
+      ): Restaurant[] => {
+        if (state) {
+          const stateItems = findBestRestaurantArray(state);
+          const normalized = this.normalizeSearchItems(stateItems);
           if (normalized.length > 0) {
             return normalized;
           }
         }
+
+        const jsonLdItems = extractJsonLdRestaurants(html);
+        if (jsonLdItems.length > 0) {
+          const mapped = jsonLdItems
+            .filter((item) => item.rid || item.url)
+            .map((item) => {
+              const rawId = item.rid ?? item.url ?? item.name;
+              return {
+                id: formatRestaurantId("opentable", rawId),
+                platform: "opentable" as const,
+                raw_id: String(rawId),
+                name: item.name,
+                neighborhood: item.neighborhood,
+                cuisine: item.cuisine,
+                price_range: item.priceRange,
+                rating: item.rating,
+                url: item.url,
+              };
+            });
+          if (mapped.length > 0) return mapped;
+        }
+        return [];
+      };
+
+      const ssrMatches = extractFromHtmlAndState(ssr.state, ssr.html);
+      if (ssrMatches.length > 0) {
+        return ssrMatches;
       }
 
-      const renderedState = extractSsrState(captured.html);
-      const renderedMatches = extractFromHtmlAndState(renderedState, captured.html);
-      if (renderedMatches.length > 0) {
-        return renderedMatches;
+      if (this.client.hasBrowseAndCapture()) {
+        const captured = await this.client.browseAndCapture(
+          ssrPath,
+          {
+            matchGqlOps: ["MultiSearch", "RestaurantsSearch", "Autocomplete"],
+            waitSelector:
+              '[data-test*="restaurant-card"], [data-rid], [data-restaurant-id]',
+          },
+          bookingUrl,
+        );
+
+        let bestGqlItems: OpenTableAutocompleteItem[] = [];
+        for (const gql of captured.capturedGql) {
+          if (gql.data && typeof gql.data === "object") {
+            const items = findBestRestaurantArray(gql.data);
+            if (items.length > bestGqlItems.length) {
+              bestGqlItems = items;
+            }
+          }
+        }
+        const normalizedGql = this.normalizeSearchItems(bestGqlItems);
+        if (normalizedGql.length > 0) {
+          return normalizedGql;
+        }
+
+        const renderedState = extractSsrState(captured.html);
+        const renderedMatches = extractFromHtmlAndState(renderedState, captured.html);
+        if (renderedMatches.length > 0) {
+          return renderedMatches;
+        }
+
+        if (captured.domRestaurants.length > 0) {
+          return captured.domRestaurants
+            .filter((card) => card.rid || card.url)
+            .map((card) => {
+              const urlRidMatch = card.url ? /(?:rid=|\/r\/[^?#]*?-)(\d+)/.exec(card.url) : null;
+              const rawId = card.rid ?? urlRidMatch?.[1] ?? card.url ?? card.name;
+              const fullUrl = card.url
+                ? card.url.startsWith("http")
+                  ? card.url
+                  : `${this.client.getBaseUrl()}${card.url.startsWith("/") ? "" : "/"}${card.url}`
+                : undefined;
+              return {
+                id: formatRestaurantId("opentable", rawId),
+                platform: "opentable" as const,
+                raw_id: String(rawId),
+                name: card.name,
+                neighborhood: card.neighborhood,
+                cuisine: card.cuisine,
+                price_range: card.priceRange,
+                rating: card.rating,
+                url: fullUrl,
+              };
+            });
+        }
+
+        return [];
       }
 
-      if (captured.domRestaurants.length > 0) {
-        return captured.domRestaurants
-          .filter((card) => card.rid || card.url)
-          .map((card) => {
-            const urlRidMatch = card.url ? /(?:rid=|\/r\/[^?#]*?-)(\d+)/.exec(card.url) : null;
-            const rawId = card.rid ?? urlRidMatch?.[1] ?? card.url ?? card.name;
-            const fullUrl = card.url
-              ? card.url.startsWith("http")
-                ? card.url
-                : `${this.client.getBaseUrl()}${card.url.startsWith("/") ? "" : "/"}${card.url}`
-              : undefined;
-            return {
-              id: formatRestaurantId("opentable", rawId),
-              platform: "opentable" as const,
-              raw_id: String(rawId),
-              name: card.name,
-              neighborhood: card.neighborhood,
-              cuisine: card.cuisine,
-              price_range: card.priceRange,
-              rating: card.rating,
-              url: fullUrl,
-            };
-          });
-      }
+      const resp = await this.client.graphql<Record<string, unknown>>("Autocomplete", {
+        term: coords.matched ? cleanQuery : searchParams.get("term") ?? cleanQuery,
+        latitude: coords.lat,
+        longitude: coords.lng,
+        useNewVersion: true,
+      });
 
-      return [];
+      return this.normalizeSearchItems(findBestRestaurantArray(resp));
+    };
+
+    const firstResults = await runSingleSearch(input.query);
+    if (firstResults.length > 0) {
+      return firstResults;
     }
 
-    const resp = await this.client.graphql<Record<string, unknown>>("Autocomplete", {
-      term: queryText,
-      latitude: 40.7128,
-      longitude: -74.006,
-      useNewVersion: true,
-    });
+    const spacedVariant = expandCompoundQuery(input.query);
+    if (spacedVariant) {
+      return runSingleSearch(spacedVariant);
+    }
 
-    const rawItems = findArrayByKeys(resp, [
-      "restaurants",
-      "autocomplete",
-      "autocompleteResults",
-      "results",
-      "hits",
-    ]) as OpenTableAutocompleteItem[];
-
-    return this.normalizeSearchItems(rawItems);
+    return [];
   }
 
   private normalizeAvailabilityPayload(
