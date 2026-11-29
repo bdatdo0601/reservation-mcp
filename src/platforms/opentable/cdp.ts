@@ -1,4 +1,5 @@
 import { chromium, type Browser, type Page } from "playwright-core";
+import { resolveCdpEndpoint } from "../../auth/cdp-endpoint.js";
 import { logStderr, ReservationError } from "../../errors.js";
 
 export interface CdpFetchInit {
@@ -54,13 +55,19 @@ export class PlaywrightCdpSession implements OpenTableCdpSession {
 
     let browser: Browser;
     try {
-      browser = await chromium.connectOverCDP(this.cdpUrl, {
-        timeout: Math.min(this.timeoutMs, 5_000),
+      const resolved = await resolveCdpEndpoint(this.cdpUrl, {
+        timeoutMs: Math.min(this.timeoutMs, 5_000),
+      });
+      browser = await chromium.connectOverCDP(resolved.wsEndpoint, {
+        timeout: Math.min(this.timeoutMs, 15_000),
       });
     } catch (err) {
+      if (err instanceof ReservationError) {
+        throw err;
+      }
       throw new ReservationError(
         "CDP_UNAVAILABLE",
-        `Cannot connect to Chrome CDP at ${this.cdpUrl}. Launch Chrome with --remote-debugging-port=9222 and sign into opentable.com.`,
+        `Cannot connect to Chrome CDP at ${this.cdpUrl}. Launch Chrome with --remote-debugging-port=9222 or enable chrome://inspect/#remote-debugging, and sign into opentable.com.`,
         { platform: "opentable", cause: err },
       );
     }

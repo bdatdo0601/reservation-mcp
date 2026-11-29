@@ -1,5 +1,6 @@
 import { chromium, type Browser } from "playwright-core";
 import { logStderr } from "../errors.js";
+import { resolveCdpEndpoint, type CdpEndpointSource } from "./cdp-endpoint.js";
 
 export interface CdpCookieLike {
   name: string;
@@ -17,6 +18,7 @@ const TOKEN_COOKIE_NAMES = [
   "resy_auth_token",
   "auth_token",
   "authtoken",
+  "token",
 ];
 
 const TOKEN_STORAGE_KEYS = [
@@ -29,10 +31,15 @@ const TOKEN_STORAGE_KEYS = [
   "user",
 ];
 
+function isJwtString(value: string): boolean {
+  const parts = value.trim().split(".");
+  return value.trim().startsWith("eyJ") && parts.length === 3 && parts.every((p) => p.length > 0);
+}
+
 function looksLikeJwtOrToken(value: string): boolean {
   const trimmed = value.trim();
   if (trimmed.length < 20) return false;
-  if (trimmed.startsWith("eyJ") && trimmed.split(".").length === 3) {
+  if (isJwtString(trimmed)) {
     return true;
   }
   return !/\s/.test(trimmed) && trimmed.length >= 24;
@@ -72,14 +79,35 @@ export function findResyTokenInStorage(
   cookies: CdpCookieLike[],
   storageEntries: StorageEntryLike[],
 ): string | undefined {
-  for (const cookie of cookies) {
-    if (cookie.domain && !cookie.domain.includes("resy.com")) {
-      continue;
-    }
+  const resyCookies = cookies.filter(
+    (c) => !c.domain || c.domain.toLowerCase().includes("resy.com"),
+  );
+
+  for (const cookie of resyCookies) {
     const lower = cookie.name.toLowerCase();
     if (TOKEN_COOKIE_NAMES.includes(lower) || (lower.includes("resy") && lower.includes("auth"))) {
-      const token = tryExtractTokenFromString(decodeURIComponent(cookie.value));
+      let decoded = cookie.value;
+      try {
+        decoded = decodeURIComponent(cookie.value);
+      } catch {
+        // Keep raw value if not valid percent-encoding
+      }
+      const token = tryExtractTokenFromString(decoded);
       if (token) return token;
+    }
+  }
+
+  // Secondary cookie pass: any Resy cookie containing a 3-part JWT (e.g. if Resy renames the cookie).
+  for (const cookie of resyCookies) {
+    let decoded = cookie.value;
+    try {
+      decoded = decodeURIComponent(cookie.value);
+    } catch {
+      // Keep raw value
+    }
+    const cleaned = decoded.trim().replace(/^"|"$/g, "");
+    if (isJwtString(cleaned)) {
+      return cleaned;
     }
   }
 
@@ -100,28 +128,48 @@ export interface ResyCdpExtractOptions {
   timeoutMs?: number;
 }
 
+export interface ResyCdpExtractResult {
+  token?: string;
+  endpointSource?: CdpEndpointSource;
+  foundResyTab: boolean;
+  resyCookieCount: number;
+  error?: string;
+}
+
 /**
  * Connect-only extraction of Resy auth token from a signed-in Chrome session over CDP.
- * Never launches a browser, never opens login dialogs, and never disrupts active tabs.
+ * Returns structured, secret-free diagnostics alongside any extracted token.
  */
-export async function extractResyTokenFromCdp(
+export async function extractResyTokenFromCdpDetailed(
   cdpUrl: string,
   options: ResyCdpExtractOptions = {},
-): Promise<string | undefined> {
-  const timeoutMs = Math.min(options.timeoutMs ?? 5_000, 5_000);
+): Promise<ResyCdpExtractResult> {
+  const timeoutMs = Math.min(options.timeoutMs ?? 15_000, 30_000);
   let browser: Browser | null = null;
+  let endpointSource: CdpEndpointSource | undefined;
+  let foundResyTab = false;
+  let resyCookieCount = 0;
 
   try {
-    browser = await chromium.connectOverCDP(cdpUrl, { timeout: timeoutMs });
+    const resolved = await resolveCdpEndpoint(cdpUrl, {
+      timeoutMs: Math.min(timeoutMs, 3_000),
+    });
+    endpointSource = resolved.source;
+
+    browser = await chromium.connectOverCDP(resolved.wsEndpoint, { timeout: timeoutMs });
     for (const ctx of browser.contexts()) {
-      const cookies = await ctx.cookies(["https://resy.com", "https://api.resy.com"]).catch(() => []);
+      const allCookies = await ctx.cookies().catch(() => []);
+      const resyCookies = allCookies.filter((c) => c.domain.toLowerCase().includes("resy.com"));
+      resyCookieCount += resyCookies.length;
+
       const storageEntries: StorageEntryLike[] = [];
 
       for (const page of ctx.pages()) {
         if (page.isClosed()) continue;
         try {
           const url = new URL(page.url());
-          if (!url.hostname.endsWith("resy.com")) continue;
+          if (!url.hostname.toLowerCase().endsWith("resy.com")) continue;
+          foundResyTab = true;
 
           const entries = await page.evaluate(() => {
             const out: Array<{ key: string; value: string }> = [];
@@ -142,21 +190,46 @@ export async function extractResyTokenFromCdp(
         }
       }
 
-      const found = findResyTokenInStorage(cookies, storageEntries);
+      const found = findResyTokenInStorage(resyCookies, storageEntries);
       if (found) {
-        return found;
+        return {
+          token: found,
+          endpointSource,
+          foundResyTab,
+          resyCookieCount,
+        };
       }
     }
-    return undefined;
+
+    return {
+      endpointSource,
+      foundResyTab,
+      resyCookieCount,
+    };
   } catch (err) {
-    logStderr("info", "Resy CDP token fallback unavailable", {
+    const reason = err instanceof Error ? err.message : String(err);
+    logStderr("info", "Resy CDP token extraction unavailable", {
       platform: "resy",
-      reason: err instanceof Error ? err.message : String(err),
+      endpoint_source: endpointSource,
+      reason,
     });
-    return undefined;
+    return {
+      endpointSource,
+      foundResyTab,
+      resyCookieCount,
+      error: reason,
+    };
   } finally {
     if (browser) {
       await browser.close().catch(() => {});
     }
   }
+}
+
+export async function extractResyTokenFromCdp(
+  cdpUrl: string,
+  options: ResyCdpExtractOptions = {},
+): Promise<string | undefined> {
+  const result = await extractResyTokenFromCdpDetailed(cdpUrl, options);
+  return result.token;
 }

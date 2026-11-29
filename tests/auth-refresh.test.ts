@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { resolveCdpEndpoint } from "../src/auth/cdp-endpoint.js";
 import { readOnePasswordSecret, writeOnePasswordSecret } from "../src/auth/onepassword.js";
 import { ResyAuthResolver } from "../src/auth/resy-auth.js";
 import { findResyTokenInStorage } from "../src/auth/resy-cdp.js";
@@ -57,12 +58,73 @@ describe("1Password CLI helpers", () => {
   });
 });
 
+describe("resolveCdpEndpoint", () => {
+  it("supports ws:// passthrough, /json/version, and DevToolsActivePort fallback on 404", async () => {
+    expect(await resolveCdpEndpoint("ws://127.0.0.1:9222/devtools/browser/abc")).toEqual({
+      wsEndpoint: "ws://127.0.0.1:9222/devtools/browser/abc",
+      source: "ws_url",
+    });
+
+    const fromVersion = await resolveCdpEndpoint("http://127.0.0.1:9222", {
+      candidateFiles: [],
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/browser/from-json" }),
+          { status: 200 },
+        ),
+    });
+    expect(fromVersion).toEqual({
+      wsEndpoint: "ws://127.0.0.1:9222/devtools/browser/from-json",
+      source: "json_version",
+    });
+
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "rmcp-cdp-test-"));
+    const activePortFile = path.join(tmpDir, "DevToolsActivePort");
+    await writeFile(activePortFile, "9222\n/devtools/browser/from-active-port\n", "utf8");
+
+    try {
+      const fromActivePort = await resolveCdpEndpoint("http://127.0.0.1:9222", {
+        candidateFiles: [activePortFile],
+        fetchImpl: async () => new Response("", { status: 404 }),
+      });
+      expect(fromActivePort).toEqual({
+        wsEndpoint: "ws://127.0.0.1:9222/devtools/browser/from-active-port",
+        source: "devtools_active_port",
+      });
+
+      // Mismatched port in DevToolsActivePort must not be accepted
+      await expect(
+        resolveCdpEndpoint("http://127.0.0.1:9333", {
+          candidateFiles: [activePortFile],
+          fetchImpl: async () => new Response("", { status: 404 }),
+        }),
+      ).rejects.toMatchObject({ code: "CDP_UNAVAILABLE" });
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("findResyTokenInStorage", () => {
   it("extracts Resy auth tokens from cookies and web storage", () => {
     const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123456";
     expect(
       findResyTokenInStorage(
         [{ name: "x-resy-auth-token", value: jwt, domain: ".resy.com" }],
+        [],
+      ),
+    ).toBe(jwt);
+
+    expect(
+      findResyTokenInStorage(
+        [{ name: "authToken", value: jwt, domain: "www.resy.com" }],
+        [],
+      ),
+    ).toBe(jwt);
+
+    expect(
+      findResyTokenInStorage(
+        [{ name: "custom_session", value: jwt, domain: ".resy.com" }],
         [],
       ),
     ).toBe(jwt);

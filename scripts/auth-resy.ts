@@ -7,7 +7,7 @@ import {
 } from "../src/auth/keychain.js";
 import { writeOnePasswordSecret } from "../src/auth/onepassword.js";
 import { ResyAuthResolver } from "../src/auth/resy-auth.js";
-import { extractResyTokenFromCdp } from "../src/auth/resy-cdp.js";
+import { extractResyTokenFromCdpDetailed } from "../src/auth/resy-cdp.js";
 import { loadConfig } from "../src/config.js";
 import { ResyClient } from "../src/platforms/resy/client.js";
 import { TokenBucketRateLimiter } from "../src/rate-limit.js";
@@ -116,11 +116,21 @@ async function main(): Promise<void> {
 
   let token = "";
   if (fromChrome) {
-    process.stderr.write(`Reading signed-in Resy session from Chrome CDP (${config.chromeCdpUrl})...\n`);
-    token = (await extractResyTokenFromCdp(config.chromeCdpUrl, { timeoutMs: 5_000 })) ?? "";
+    process.stderr.write(
+      `Reading signed-in Resy session from Chrome CDP (${config.chromeCdpUrl})...\n` +
+        `(If Chrome shows an "Allow remote debugging?" dialog, click Allow.)\n`,
+    );
+    const extracted = await extractResyTokenFromCdpDetailed(config.chromeCdpUrl, {
+      timeoutMs: 20_000,
+    });
+    token = extracted.token ?? "";
     if (!token) {
       process.stderr.write(
-        "Error: Could not find a Resy auth token in Chrome. Make sure Chrome is running with --remote-debugging-port=9222 and you are signed into https://resy.com.\n",
+        [
+          "Error: Could not find a Resy auth token in Chrome.",
+          `Diagnostics: endpoint_source=${extracted.endpointSource ?? "none"}, found_resy_tab=${extracted.foundResyTab}, resy_cookies=${extracted.resyCookieCount}${extracted.error ? `, detail=${extracted.error}` : ""}`,
+          "Make sure Chrome remote debugging is active (--remote-debugging-port=9222 or chrome://inspect/#remote-debugging) and you are signed into https://resy.com.",
+        ].join("\n") + "\n",
       );
       process.exit(1);
     }

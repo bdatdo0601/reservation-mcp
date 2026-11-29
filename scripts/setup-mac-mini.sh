@@ -60,6 +60,20 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+cdp_active_port_matches() {
+  local port="$1"
+  local f
+  for f in \
+    "${HOME}/Library/Application Support/Google/Chrome/DevToolsActivePort" \
+    "${CHROME_PROFILE_DIR}/DevToolsActivePort"; do
+    if [[ -f "${f}" ]] && [[ "$(head -n 1 "${f}" 2>/dev/null | tr -d '[:space:]')" == "${port}" ]]; then
+      echo "${f}"
+      return 0
+    fi
+  done
+  return 1
+}
+
 check_status() {
   echo "=== reservation-mcp Mac mini Status ==="
   echo "Repo: ${REPO_DIR}"
@@ -90,7 +104,9 @@ check_status() {
   fi
 
   if curl -fsS "http://127.0.0.1:${CDP_PORT}/json/version" >/dev/null 2>&1; then
-    echo "Chrome CDP (127.0.0.1:${CDP_PORT}): LISTENING"
+    echo "Chrome CDP (127.0.0.1:${CDP_PORT}): LISTENING (/json/version)"
+  elif active_file="$(cdp_active_port_matches "${CDP_PORT}")"; then
+    echo "Chrome CDP (127.0.0.1:${CDP_PORT}): LISTENING (DevToolsActivePort: ${active_file})"
   else
     echo "Chrome CDP (127.0.0.1:${CDP_PORT}): NOT LISTENING"
   fi
@@ -178,7 +194,7 @@ if [[ "${SKIP_CHROME}" == false ]]; then
 </plist>
 EOF
 
-    if curl -fsS "http://127.0.0.1:${CDP_PORT}/json/version" >/dev/null 2>&1; then
+    if curl -fsS "http://127.0.0.1:${CDP_PORT}/json/version" >/dev/null 2>&1 || cdp_active_port_matches "${CDP_PORT}" >/dev/null; then
       echo "Chrome CDP is already listening on 127.0.0.1:${CDP_PORT}; skipping launchctl restart."
     else
       launchctl bootout "gui/$(id -u)" "${PLIST_PATH}" >/dev/null 2>&1 || true

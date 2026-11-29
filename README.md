@@ -58,7 +58,7 @@ When a token expires later, you **do not need to restart the MCP server**: eithe
 
 ### 3. Configure OpenTable (Signed-In Chrome over CDP)
 
-Start Chrome with remote debugging enabled using a dedicated user profile or your signed-in profile, and log into `https://www.opentable.com`:
+Start Chrome with remote debugging enabled using a dedicated user profile or your signed-in profile (or enable built-in remote debugging via `chrome://inspect/#remote-debugging`, which `reservation-mcp` resolves automatically via `DevToolsActivePort`), and log into `https://www.opentable.com`:
 
 ```bash
 /Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome \
