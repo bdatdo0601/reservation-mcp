@@ -66,7 +66,11 @@ const SENSITIVE_KEY_PATTERNS = [
 
 function isSensitiveKey(key: string): boolean {
   const normalized = key.toLowerCase();
-  if (normalized === "preview_id" || normalized === "previewid") {
+  if (
+    normalized === "preview_id" ||
+    normalized === "previewid" ||
+    normalized === "csrf_present"
+  ) {
     return false;
   }
   return SENSITIVE_KEY_PATTERNS.some((pattern) => normalized.includes(pattern));

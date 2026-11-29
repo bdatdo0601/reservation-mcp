@@ -87,6 +87,8 @@ describe("Secret redaction and error serialization", () => {
   it("redacts tokens, cookies, api keys, and contact info", () => {
     const redacted = redactSecrets({
       preview_id: "prv_keep_me",
+      csrf_present: false,
+      csrfToken: "secret-csrf-value",
       authToken: "secret-jwt-token",
       cookie: "_abck=supersecret; session=123",
       user: {
@@ -97,6 +99,8 @@ describe("Secret redaction and error serialization", () => {
     }) as Record<string, unknown>;
 
     expect(redacted.preview_id).toBe("prv_keep_me");
+    expect(redacted.csrf_present).toBe(false);
+    expect(redacted.csrfToken).toBe("[REDACTED]");
     expect(redacted.authToken).toBe("[REDACTED]");
     expect(redacted.cookie).toBe("[REDACTED]");
     expect((redacted.user as Record<string, unknown>).email).toBe("[REDACTED]");

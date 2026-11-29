@@ -2,7 +2,11 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { OpenTableAdapter } from "../src/platforms/opentable/adapter.js";
 import type { CdpFetchInit, CdpFetchResult, OpenTableCdpSession } from "../src/platforms/opentable/cdp.js";
-import { OpenTableClient, extractCsrfTokenFromHtml } from "../src/platforms/opentable/client.js";
+import {
+  OpenTableClient,
+  extractCsrfTokenFromHtml,
+  extractSsrState,
+} from "../src/platforms/opentable/client.js";
 import { TokenBucketRateLimiter } from "../src/rate-limit.js";
 
 function loadFixture(name: string): string {
@@ -35,6 +39,9 @@ describe("OpenTableAdapter (recorded fixtures)", () => {
     expect(
       extractCsrfTokenFromHtml('<script>window.__INITIAL_STATE__ = {"csrfToken":"state_tok_456"};</script>'),
     ).toBe("state_tok_456");
+    expect(
+      extractSsrState('<script id="initial-state" type="application/json">{"multiSearch":{"restaurants":[{"name":"Balthazar"}]}}</script>'),
+    ).toEqual({ multiSearch: { restaurants: [{ name: "Balthazar" }] } });
 
     const seenHeaders: Array<Record<string, string> | undefined> = [];
     const cdp = createMockCdp((pathOrUrl, init) => {
@@ -385,5 +392,116 @@ describe("OpenTableAdapter (recorded fixtures)", () => {
 
     const cancelled = await adapter.cancelReservation("OT-555999", true);
     expect(cancelled.status).toBe("cancelled");
+  });
+
+  it("uses browseAndCapture for client-hydrated search & availability and stops immediately on 403", async () => {
+    const cdp: OpenTableCdpSession = {
+      async fetchSameOrigin() {
+        return {
+          status: 200,
+          contentType: "text/html",
+          url: "https://www.opentable.com/s?term=Balthazar",
+          bodyText: "<html><body></body></html>",
+        };
+      },
+      async getActiveTabStatus() {
+        return { connected: true, pageUrl: "https://www.opentable.com/" };
+      },
+      async browseAndCapture(pathOrUrl) {
+        if (pathOrUrl.startsWith("/s?")) {
+          return {
+            status: 200,
+            contentType: "text/html",
+            url: "https://www.opentable.com/s?term=Balthazar",
+            html: "<html><body></body></html>",
+            capturedGql: [],
+            domRestaurants: [
+              {
+                rid: "24680",
+                name: "Balthazar",
+                url: "/r/balthazar-new-york",
+              },
+            ],
+            domSlots: [],
+          };
+        }
+        return {
+          status: 200,
+          contentType: "text/html",
+          url: "https://www.opentable.com/restaurant/profile/24680",
+          html: "<html><body></body></html>",
+          capturedGql: [
+            {
+              opname: "RestaurantsAvailability",
+              data: JSON.parse(loadFixture("availability.json")),
+            },
+          ],
+          domRestaurants: [],
+          domSlots: [],
+        };
+      },
+      async close() {},
+    };
+
+    const adapter = new OpenTableAdapter(
+      new OpenTableClient({
+        baseUrl: "https://www.opentable.com",
+        cdpSession: cdp,
+        rateLimiter: new TokenBucketRateLimiter({ maxPerMinute: 30 }),
+      }),
+      "handoff",
+    );
+
+    const results = await adapter.searchRestaurants({ query: "Balthazar", location: "New York" });
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({
+      id: "opentable:24680",
+      name: "Balthazar",
+      url: "https://www.opentable.com/r/balthazar-new-york",
+    });
+
+    const avail = await adapter.checkAvailability({
+      rawRestaurantId: "24680",
+      date: "2026-12-12",
+      partySize: 2,
+      preferredTime: "19:00",
+    });
+    expect(avail.slots).toHaveLength(2);
+    expect(avail.slots[1]?.time).toBe("19:30");
+
+    // 403 during browseAndCapture must immediately throw CHALLENGE_REQUIRED with zero retries
+    let browseCalls = 0;
+    const blockedAdapter = new OpenTableAdapter(
+      new OpenTableClient({
+        baseUrl: "https://www.opentable.com",
+        cdpSession: {
+          async fetchSameOrigin() {
+            return { status: 200, contentType: "text/html", url: "https://www.opentable.com/s", bodyText: "<html></html>" };
+          },
+          async getActiveTabStatus() {
+            return { connected: true };
+          },
+          async browseAndCapture() {
+            browseCalls++;
+            return {
+              status: 403,
+              contentType: "text/html",
+              url: "https://www.opentable.com/s",
+              html: "<html>Access Denied</html>",
+              capturedGql: [],
+              domRestaurants: [],
+              domSlots: [],
+            };
+          },
+          async close() {},
+        },
+        rateLimiter: new TokenBucketRateLimiter({ maxPerMinute: 30 }),
+      }),
+      "handoff",
+    );
+    await expect(
+      blockedAdapter.searchRestaurants({ query: "Balthazar", location: "New York" }),
+    ).rejects.toMatchObject({ code: "CHALLENGE_REQUIRED" });
+    expect(browseCalls).toBe(1);
   });
 });

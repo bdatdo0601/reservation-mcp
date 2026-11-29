@@ -16,6 +16,7 @@ import {
 import {
   buildOpenTableBookingUrl,
   extractJsonLdRestaurants,
+  extractSsrState,
   type OpenTableAutocompleteItem,
   type OpenTableClient,
   type OpenTableTimeslot,
@@ -229,42 +230,113 @@ export class OpenTableAdapter implements PlatformAdapter {
     }
 
     const ssrPath = `/s?${searchParams.toString()}`;
-    const ssr = await this.client.fetchSsrPage(
-      ssrPath,
-      `${this.client.getBaseUrl()}${ssrPath}`,
-    );
+    const bookingUrl = `${this.client.getBaseUrl()}${ssrPath}`;
+    const ssr = await this.client.fetchSsrPage(ssrPath, bookingUrl);
 
-    if (ssr.state) {
-      const stateItems = findArrayByKeys(ssr.state, [
-        "restaurants",
-        "searchResults",
-        "results",
-        "hits",
-      ]) as OpenTableAutocompleteItem[];
-      const normalized = this.normalizeSearchItems(stateItems);
-      if (normalized.length > 0) {
-        return normalized;
+    const extractFromHtmlAndState = (
+      state: Record<string, unknown> | null,
+      html: string,
+    ): Restaurant[] => {
+      if (state) {
+        const stateItems = findArrayByKeys(state, [
+          "restaurants",
+          "searchResults",
+          "results",
+          "hits",
+        ]) as OpenTableAutocompleteItem[];
+        const normalized = this.normalizeSearchItems(stateItems);
+        if (normalized.length > 0) {
+          return normalized;
+        }
       }
+
+      const jsonLdItems = extractJsonLdRestaurants(html);
+      if (jsonLdItems.length > 0) {
+        const mapped = jsonLdItems
+          .filter((item) => item.rid || item.url)
+          .map((item) => {
+            const rawId = item.rid ?? item.url ?? item.name;
+            return {
+              id: formatRestaurantId("opentable", rawId),
+              platform: "opentable" as const,
+              raw_id: String(rawId),
+              name: item.name,
+              neighborhood: item.neighborhood,
+              cuisine: item.cuisine,
+              price_range: item.priceRange,
+              rating: item.rating,
+              url: item.url,
+            };
+          });
+        if (mapped.length > 0) return mapped;
+      }
+      return [];
+    };
+
+    const ssrMatches = extractFromHtmlAndState(ssr.state, ssr.html);
+    if (ssrMatches.length > 0) {
+      return ssrMatches;
     }
 
-    const jsonLdItems = extractJsonLdRestaurants(ssr.html);
-    if (jsonLdItems.length > 0) {
-      return jsonLdItems
-        .filter((item) => item.rid || item.url)
-        .map((item) => {
-          const rawId = item.rid ?? item.url ?? item.name;
-          return {
-            id: formatRestaurantId("opentable", rawId),
-            platform: "opentable",
-            raw_id: String(rawId),
-            name: item.name,
-            neighborhood: item.neighborhood,
-            cuisine: item.cuisine,
-            price_range: item.priceRange,
-            rating: item.rating,
-            url: item.url,
-          };
-        });
+    if (this.client.hasBrowseAndCapture()) {
+      const captured = await this.client.browseAndCapture(
+        ssrPath,
+        {
+          matchGqlOps: ["MultiSearch", "RestaurantsSearch", "Autocomplete"],
+          waitSelector: 'a[href*="/r/"], [data-rid]',
+        },
+        bookingUrl,
+      );
+
+      for (const gql of captured.capturedGql) {
+        if (gql.data && typeof gql.data === "object") {
+          const items = findArrayByKeys(gql.data, [
+            "restaurants",
+            "autocomplete",
+            "autocompleteResults",
+            "searchResults",
+            "results",
+            "hits",
+          ]) as OpenTableAutocompleteItem[];
+          const normalized = this.normalizeSearchItems(items);
+          if (normalized.length > 0) {
+            return normalized;
+          }
+        }
+      }
+
+      const renderedState = extractSsrState(captured.html);
+      const renderedMatches = extractFromHtmlAndState(renderedState, captured.html);
+      if (renderedMatches.length > 0) {
+        return renderedMatches;
+      }
+
+      if (captured.domRestaurants.length > 0) {
+        return captured.domRestaurants
+          .filter((card) => card.rid || card.url)
+          .map((card) => {
+            const urlRidMatch = card.url ? /(?:rid=|\/r\/[^?#]*?-)(\d+)/.exec(card.url) : null;
+            const rawId = card.rid ?? urlRidMatch?.[1] ?? card.url ?? card.name;
+            const fullUrl = card.url
+              ? card.url.startsWith("http")
+                ? card.url
+                : `${this.client.getBaseUrl()}${card.url.startsWith("/") ? "" : "/"}${card.url}`
+              : undefined;
+            return {
+              id: formatRestaurantId("opentable", rawId),
+              platform: "opentable" as const,
+              raw_id: String(rawId),
+              name: card.name,
+              neighborhood: card.neighborhood,
+              cuisine: card.cuisine,
+              price_range: card.priceRange,
+              rating: card.rating,
+              url: fullUrl,
+            };
+          });
+      }
+
+      return [];
     }
 
     const resp = await this.client.graphql<Record<string, unknown>>("Autocomplete", {
@@ -285,32 +357,10 @@ export class OpenTableAdapter implements PlatformAdapter {
     return this.normalizeSearchItems(rawItems);
   }
 
-  async checkAvailability(input: AvailabilityInput): Promise<{
-    restaurant_name?: string;
-    slots: TimeSlot[];
-  }> {
-    const baseTime = input.preferredTime ?? "19:00";
-    const ridNum = Number(input.rawRestaurantId);
-    const restaurantIds = Number.isFinite(ridNum) ? [ridNum] : [input.rawRestaurantId];
-
-    const resp = await this.client.graphql<Record<string, unknown>>(
-      "RestaurantsAvailability",
-      {
-        restaurantIds,
-        date: input.date,
-        time: baseTime,
-        partySize: input.partySize,
-        databaseRegion: "NA",
-      },
-      buildOpenTableBookingUrl({
-        baseUrl: this.client.getBaseUrl(),
-        rid: input.rawRestaurantId,
-        date: input.date,
-        time: baseTime,
-        partySize: input.partySize,
-      }),
-    );
-
+  private normalizeAvailabilityPayload(
+    resp: Record<string, unknown>,
+    baseTime: string,
+  ): { restaurant_name?: string; slots: TimeSlot[] } {
     const dataObj = asRecord(resp.data);
     const availArray = Array.isArray(dataObj?.availability)
       ? (dataObj.availability as Record<string, unknown>[])
@@ -369,6 +419,79 @@ export class OpenTableAdapter implements PlatformAdapter {
       restaurant_name: restaurantName,
       slots,
     };
+  }
+
+  async checkAvailability(input: AvailabilityInput): Promise<{
+    restaurant_name?: string;
+    slots: TimeSlot[];
+  }> {
+    const baseTime = input.preferredTime ?? "19:00";
+    const bookingUrl = buildOpenTableBookingUrl({
+      baseUrl: this.client.getBaseUrl(),
+      rid: input.rawRestaurantId,
+      date: input.date,
+      time: baseTime,
+      partySize: input.partySize,
+    });
+
+    if (this.client.hasBrowseAndCapture()) {
+      const profilePath = `/restaurant/profile/${encodeURIComponent(input.rawRestaurantId)}?covers=${input.partySize}&dateTime=${encodeURIComponent(`${input.date}T${baseTime}`)}`;
+      const captured = await this.client.browseAndCapture(
+        profilePath,
+        {
+          matchGqlOps: ["RestaurantsAvailability"],
+          waitSelector: '[data-test*="time-slot"], button[data-time]',
+        },
+        bookingUrl,
+      );
+
+      for (const gql of captured.capturedGql) {
+        if (
+          gql.opname.toLowerCase() === "restaurantsavailability" &&
+          gql.data &&
+          typeof gql.data === "object"
+        ) {
+          const normalized = this.normalizeAvailabilityPayload(
+            gql.data as Record<string, unknown>,
+            baseTime,
+          );
+          if (normalized.slots.length > 0) {
+            return normalized;
+          }
+        }
+      }
+
+      if (captured.domSlots.length > 0) {
+        return {
+          slots: captured.domSlots.map((s) => ({
+            slot_id: encodeOpenTableSlotId({
+              time: s.time,
+              seatingType: s.seatingType,
+            }),
+            time: s.time,
+            seating_type: s.seatingType,
+            requires_card: false,
+          })),
+        };
+      }
+    }
+
+    const ridNum = Number(input.rawRestaurantId);
+    const restaurantIds = Number.isFinite(ridNum) ? [ridNum] : [input.rawRestaurantId];
+
+    const resp = await this.client.graphql<Record<string, unknown>>(
+      "RestaurantsAvailability",
+      {
+        restaurantIds,
+        date: input.date,
+        time: baseTime,
+        partySize: input.partySize,
+        databaseRegion: "NA",
+      },
+      bookingUrl,
+    );
+
+    return this.normalizeAvailabilityPayload(resp, baseTime);
   }
 
   async previewBooking(input: PreviewInput): Promise<StoredPreviewPayload> {

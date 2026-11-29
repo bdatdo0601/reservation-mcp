@@ -16,11 +16,43 @@ export interface CdpFetchResult {
   bodyText: string;
 }
 
+export interface BrowseCaptureOptions {
+  matchGqlOps?: string[];
+  waitSelector?: string;
+  timeoutMs?: number;
+}
+
+export interface DomRestaurantCard {
+  rid?: string;
+  name: string;
+  neighborhood?: string;
+  cuisine?: string;
+  priceRange?: string;
+  rating?: number;
+  url?: string;
+}
+
+export interface DomTimeSlot {
+  time: string;
+  seatingType?: string;
+}
+
+export interface BrowseCaptureResult {
+  status: number;
+  contentType: string;
+  url: string;
+  html: string;
+  capturedGql: Array<{ opname: string; data: unknown }>;
+  domRestaurants: DomRestaurantCard[];
+  domSlots: DomTimeSlot[];
+}
+
 export interface OpenTableCdpSession {
   fetchSameOrigin(pathOrUrl: string, init?: CdpFetchInit): Promise<CdpFetchResult>;
   getActiveTabStatus(): Promise<{ connected: boolean; pageUrl?: string }>;
   getCsrfToken?(): Promise<string | undefined>;
   setCsrfToken?(token: string): void;
+  browseAndCapture?(pathOrUrl: string, options?: BrowseCaptureOptions): Promise<BrowseCaptureResult>;
   close(): Promise<void>;
 }
 
@@ -267,6 +299,197 @@ export class PlaywrightCdpSession implements OpenTableCdpSession {
         `OpenTable CDP request failed: ${err instanceof Error ? err.message : String(err)}`,
         { platform: "opentable", cause: err },
       );
+    }
+  }
+
+  /**
+   * Loads an OpenTable page in a temporary tab inside the signed-in Chrome context,
+   * capturing live GraphQL responses, CSRF headers, and rendered DOM cards/slots
+   * without touching the user's open tabs.
+   */
+  async browseAndCapture(
+    pathOrUrl: string,
+    options: BrowseCaptureOptions = {},
+  ): Promise<BrowseCaptureResult> {
+    const targetUrl = pathOrUrl.startsWith("http")
+      ? new URL(pathOrUrl)
+      : new URL(pathOrUrl, this.baseUrl);
+
+    if (targetUrl.origin !== this.allowedOrigin) {
+      throw new ReservationError(
+        "VALIDATION_ERROR",
+        `Blocked non-OpenTable origin in CDP browse: ${targetUrl.origin}`,
+        { platform: "opentable" },
+      );
+    }
+
+    const basePage = await this.ensurePage();
+    const context = basePage.context();
+    let tempPage: Page | null = null;
+    const startMs = Date.now();
+    const timeoutMs = Math.min(options.timeoutMs ?? this.timeoutMs, 15_000);
+    const capturedGql: Array<{ opname: string; data: unknown }> = [];
+    const matchOps = new Set((options.matchGqlOps ?? []).map((s) => s.toLowerCase()));
+
+    let resolveMatched: (() => void) | undefined;
+    const matchedPromise = new Promise<void>((resolve) => {
+      resolveMatched = resolve;
+    });
+
+    try {
+      tempPage = await context.newPage();
+
+      tempPage.on("request", (req) => {
+        const hdrs = req.headers();
+        if (hdrs["x-csrf-token"]) {
+          this.setCsrfToken(hdrs["x-csrf-token"]);
+        }
+      });
+
+      tempPage.on("response", (res) => {
+        const resUrl = res.url();
+        if (!resUrl.includes("/dapi/fe/gql") || !res.ok()) return;
+        let opname = "";
+        try {
+          opname = new URL(resUrl).searchParams.get("opname") ?? "";
+        } catch {
+          return;
+        }
+        void res
+          .json()
+          .then((json: unknown) => {
+            capturedGql.push({ opname, data: json });
+            if (matchOps.size > 0 && matchOps.has(opname.toLowerCase())) {
+              resolveMatched?.();
+            }
+          })
+          .catch(() => {});
+      });
+
+      const navResponse = await tempPage.goto(targetUrl.toString(), {
+        waitUntil: "domcontentloaded",
+        timeout: timeoutMs,
+      });
+
+      const status = navResponse?.status() ?? 200;
+      const contentType = navResponse?.headers()["content-type"] ?? "text/html";
+
+      if (status < 400) {
+        const waitPromises: Promise<unknown>[] = [
+          new Promise((r) => setTimeout(r, 4_000)),
+        ];
+        if (matchOps.size > 0) {
+          waitPromises.push(matchedPromise);
+        }
+        if (options.waitSelector) {
+          waitPromises.push(
+            tempPage
+              .waitForSelector(options.waitSelector, { timeout: 4_000 })
+              .catch(() => {}),
+          );
+        }
+        await Promise.race(waitPromises);
+        await new Promise((r) => setTimeout(r, 300));
+      }
+
+      const html = await tempPage.content();
+      const extracted = await tempPage
+        .evaluate(() => {
+          const domRestaurants: Array<{
+            rid?: string;
+            name: string;
+            neighborhood?: string;
+            cuisine?: string;
+            priceRange?: string;
+            rating?: number;
+            url?: string;
+          }> = [];
+          const seenKeys = new Set<string>();
+
+          const cards = Array.from(
+            document.querySelectorAll('[data-rid], [data-test*="restaurant-card"], a[href*="/r/"]'),
+          );
+          for (const el of cards) {
+            const linkEl = el.tagName === "A" ? (el as HTMLAnchorElement) : el.querySelector('a[href*="/r/"]');
+            const href = (linkEl as HTMLAnchorElement | null)?.getAttribute("href") ?? undefined;
+            const ridAttr =
+              el.getAttribute("data-rid") ??
+              el.closest("[data-rid]")?.getAttribute("data-rid") ??
+              undefined;
+            const heading =
+              el.querySelector("h2, h3, [data-test*='restaurant-name']")?.textContent?.trim() ??
+              (el.tagName === "A" ? el.textContent?.trim() : undefined);
+
+            const name = heading?.replace(/\s+/g, " ").trim();
+            if (!name || name.length < 2 || name.length > 120) continue;
+
+            const dedupeKey = ridAttr ?? href ?? name;
+            if (seenKeys.has(dedupeKey)) continue;
+            seenKeys.add(dedupeKey);
+
+            domRestaurants.push({
+              rid: ridAttr || undefined,
+              name,
+              url: href,
+            });
+            if (domRestaurants.length >= 25) break;
+          }
+
+          const domSlots: Array<{ time: string; seatingType?: string }> = [];
+          const slotEls = Array.from(
+            document.querySelectorAll('[data-test*="time-slot"], button[data-time], a[data-time]'),
+          );
+          for (const el of slotEls) {
+            const raw = (el.getAttribute("data-time") ?? el.textContent ?? "").trim();
+            const m = /(\d{1,2}):(\d{2})\s*(AM|PM)?/i.exec(raw);
+            if (!m) continue;
+            let hour = Number(m[1]);
+            const min = m[2]!;
+            const ampm = m[3]?.toUpperCase();
+            if (ampm === "PM" && hour < 12) hour += 12;
+            if (ampm === "AM" && hour === 12) hour = 0;
+            const time = `${String(hour).padStart(2, "0")}:${min}`;
+            if (!domSlots.some((s) => s.time === time)) {
+              domSlots.push({ time });
+            }
+          }
+
+          return { domRestaurants, domSlots };
+        })
+        .catch(() => ({ domRestaurants: [], domSlots: [] }));
+
+      logStderr("info", "OpenTable CDP browseAndCapture", {
+        platform: "opentable",
+        path: targetUrl.pathname,
+        status,
+        captured_gql_ops: capturedGql.map((g) => g.opname),
+        dom_restaurants: extracted.domRestaurants.length,
+        dom_slots: extracted.domSlots.length,
+        duration_ms: Date.now() - startMs,
+      });
+
+      return {
+        status,
+        contentType,
+        url: tempPage.url(),
+        html,
+        capturedGql,
+        domRestaurants: extracted.domRestaurants,
+        domSlots: extracted.domSlots,
+      };
+    } catch (err) {
+      if (err instanceof ReservationError) {
+        throw err;
+      }
+      throw new ReservationError(
+        "CDP_UNAVAILABLE",
+        `OpenTable CDP browse failed: ${err instanceof Error ? err.message : String(err)}`,
+        { platform: "opentable", cause: err },
+      );
+    } finally {
+      if (tempPage && !tempPage.isClosed()) {
+        await tempPage.close().catch(() => {});
+      }
     }
   }
 

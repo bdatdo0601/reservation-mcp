@@ -1,6 +1,11 @@
 import { logStderr, ReservationError } from "../../errors.js";
 import type { TokenBucketRateLimiter } from "../../rate-limit.js";
-import type { OpenTableCdpSession, CdpFetchResult } from "./cdp.js";
+import type {
+  BrowseCaptureOptions,
+  BrowseCaptureResult,
+  CdpFetchResult,
+  OpenTableCdpSession,
+} from "./cdp.js";
 import {
   assertNoPersistedQueryError,
   buildPersistedQueryBody,
@@ -106,12 +111,18 @@ export function detectChallengeResponse(
  * Extracts embedded SSR JSON state (`window.__INITIAL_STATE__ = {...};` or `<script id="__NEXT_DATA__">`).
  */
 export function extractSsrState(html: string): Record<string, unknown> | null {
-  const nextDataMatch = /<script[^>]+id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i.exec(html);
-  if (nextDataMatch?.[1]) {
-    try {
-      return JSON.parse(nextDataMatch[1]) as Record<string, unknown>;
-    } catch {
-      // fall through
+  for (const scriptId of ["initial-state", "__NEXT_DATA__"]) {
+    const scriptRegex = new RegExp(
+      `<script[^>]+id=["']${scriptId}["'][^>]*>([\\s\\S]*?)<\\/script>`,
+      "i",
+    );
+    const scriptMatch = scriptRegex.exec(html);
+    if (scriptMatch?.[1]) {
+      try {
+        return JSON.parse(scriptMatch[1]) as Record<string, unknown>;
+      } catch {
+        // fall through
+      }
     }
   }
 
@@ -331,6 +342,42 @@ export class OpenTableClient {
 
   getBaseUrl(): string {
     return this.baseUrl;
+  }
+
+  hasBrowseAndCapture(): boolean {
+    return typeof this.cdp.browseAndCapture === "function";
+  }
+
+  async browseAndCapture(
+    path: string,
+    options: BrowseCaptureOptions = {},
+    bookingUrl?: string,
+  ): Promise<BrowseCaptureResult> {
+    if (!this.cdp.browseAndCapture) {
+      throw new ReservationError(
+        "CDP_UNAVAILABLE",
+        "CDP browseAndCapture is not supported by this session.",
+        { platform: "opentable", bookingUrl },
+      );
+    }
+
+    this.rateLimiter.consumeOrThrow("opentable");
+    const res = await this.cdp.browseAndCapture(path, options);
+    detectChallengeResponse(
+      {
+        status: res.status,
+        contentType: res.contentType,
+        url: res.url,
+        bodyText: res.html,
+      },
+      { expectJson: false, bookingUrl },
+    );
+
+    const extractedCsrf = extractCsrfTokenFromHtml(res.html);
+    if (extractedCsrf) {
+      this.cdp.setCsrfToken?.(extractedCsrf);
+    }
+    return res;
   }
 
   async checkCdpHealth(): Promise<{ connected: boolean; signedIn: boolean; details: string }> {
