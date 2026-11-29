@@ -1,4 +1,4 @@
-import { chromium, type Browser } from "playwright-core";
+import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import { logStderr } from "../errors.js";
 import { resolveCdpEndpoint, type CdpEndpointSource } from "./cdp-endpoint.js";
 
@@ -15,7 +15,7 @@ export interface StorageEntryLike {
 
 export interface ResyTokenCandidate {
   token: string;
-  sourceKind: "cookie" | "storage";
+  sourceKind: "cookie" | "storage" | "network_header";
   keyName: string;
   domain?: string;
   isJwt: boolean;
@@ -61,6 +61,9 @@ const IGNORED_COOKIE_PREFIXES = [
 
 function isIgnoredCookieName(name: string): boolean {
   const lower = name.toLowerCase();
+  if (lower.includes("refresh_token") || lower.includes("refreshtoken")) {
+    return true;
+  }
   return IGNORED_COOKIE_PREFIXES.some((prefix) => lower.startsWith(prefix));
 }
 
@@ -263,6 +266,90 @@ export interface ResyCdpExtractResult {
   error?: string;
 }
 
+async function captureResyTokenFromTempTab(
+  context: BrowserContext,
+  timeoutMs: number,
+): Promise<ResyTokenCandidate | undefined> {
+  let tempPage: Page | null = null;
+  const captureBudgetMs = Math.min(timeoutMs, 10_000);
+
+  try {
+    tempPage = await context.newPage();
+    let resolveCaptured!: (cand: ResyTokenCandidate | undefined) => void;
+    const capturedPromise = new Promise<ResyTokenCandidate | undefined>((resolve) => {
+      resolveCaptured = resolve;
+    });
+
+    let settled = false;
+    const acceptToken = (rawToken: string, keyName: string) => {
+      if (settled) return;
+      const cleaned = rawToken.trim();
+      if (!looksLikeJwtOrToken(cleaned)) return;
+      settled = true;
+      const jwt = inspectJwtExpiry(cleaned);
+      resolveCaptured({
+        token: cleaned,
+        sourceKind: "network_header",
+        keyName,
+        isJwt: jwt.isJwt,
+        jwtExpIso: jwt.jwtExpIso,
+        isExpired: jwt.isExpired,
+        priority: jwt.isExpired ? 4 : 0,
+      });
+    };
+
+    tempPage.on("request", (req) => {
+      const reqUrl = req.url();
+      if (!reqUrl.includes("api.resy.com")) return;
+      const headers = req.headers();
+      const authHeader = headers["x-resy-auth-token"] ?? headers["x-resy-universal-auth"];
+      if (authHeader) {
+        acceptToken(authHeader, "x-resy-auth-token");
+      }
+    });
+
+    tempPage.on("response", (res) => {
+      const resUrl = res.url();
+      if (!resUrl.includes("api.resy.com") || !resUrl.includes("/auth") || !res.ok()) return;
+      void res
+        .json()
+        .then((body: unknown) => {
+          if (body && typeof body === "object") {
+            const rec = body as Record<string, unknown>;
+            const tok = rec.token ?? rec.auth_token;
+            if (typeof tok === "string") {
+              acceptToken(tok, "auth_response.token");
+            }
+          }
+        })
+        .catch(() => {});
+    });
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolveCaptured(undefined);
+      }
+    }, captureBudgetMs);
+
+    try {
+      await tempPage.goto("https://resy.com", {
+        waitUntil: "domcontentloaded",
+        timeout: captureBudgetMs,
+      });
+      return await capturedPromise;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return undefined;
+  } finally {
+    if (tempPage && !tempPage.isClosed()) {
+      await tempPage.close().catch(() => {});
+    }
+  }
+}
+
 /**
  * Connect-only extraction of Resy auth token from a signed-in Chrome session over CDP.
  * Returns structured, secret-free diagnostics alongside ranked candidates.
@@ -279,6 +366,7 @@ export async function extractResyTokenFromCdpDetailed(
   const cookieNamesSet = new Set<string>();
   const storageKeysSet = new Set<string>();
   const allCandidates: ResyTokenCandidate[] = [];
+  let resyContext: BrowserContext | undefined;
 
   try {
     const resolved = await resolveCdpEndpoint(cdpUrl, {
@@ -291,6 +379,9 @@ export async function extractResyTokenFromCdpDetailed(
       const allCookies = await ctx.cookies().catch(() => []);
       const resyCookies = allCookies.filter((c) => c.domain.toLowerCase().includes("resy.com"));
       resyCookieCount += resyCookies.length;
+      if (resyCookies.length > 0 && !resyContext) {
+        resyContext = ctx;
+      }
       for (const c of resyCookies) {
         cookieNamesSet.add(c.name);
       }
@@ -303,6 +394,9 @@ export async function extractResyTokenFromCdpDetailed(
           const url = new URL(page.url());
           if (!url.hostname.toLowerCase().endsWith("resy.com")) continue;
           foundResyTab = true;
+          if (!resyContext) {
+            resyContext = ctx;
+          }
 
           const entries = await page.evaluate(() => {
             const out: Array<{ key: string; value: string }> = [];
@@ -327,6 +421,17 @@ export async function extractResyTokenFromCdpDetailed(
       }
 
       allCandidates.push(...findResyTokenCandidates(resyCookies, storageEntries));
+    }
+
+    const hasLiveAccessCandidate = allCandidates.some((c) => !c.isExpired);
+    if (!hasLiveAccessCandidate) {
+      const targetCtx = resyContext ?? browser.contexts()[0];
+      if (targetCtx) {
+        const netCandidate = await captureResyTokenFromTempTab(targetCtx, timeoutMs);
+        if (netCandidate) {
+          allCandidates.unshift(netCandidate);
+        }
+      }
     }
 
     const deduped = [...new Map(allCandidates.map((c) => [c.token, c])).values()].sort(

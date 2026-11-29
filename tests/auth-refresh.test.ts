@@ -184,6 +184,7 @@ describe("findResyTokenInStorage", () => {
       [
         { name: "_ga", value: analyticsJwt, domain: ".resy.com" },
         { name: "__cf_bm", value: analyticsJwt, domain: ".resy.com" },
+        { name: "production_refresh_token", value: analyticsJwt, domain: ".resy.com" },
         { name: "other_jwt", value: expiredJwt, domain: ".resy.com" },
         { name: "authToken", value: freshJwt, domain: ".resy.com" },
       ],
