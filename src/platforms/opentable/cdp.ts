@@ -366,10 +366,25 @@ export class PlaywrightCdpSession implements OpenTableCdpSession {
           .catch(() => {});
       });
 
-      const navResponse = await tempPage.goto(targetUrl.toString(), {
-        waitUntil: "domcontentloaded",
-        timeout: timeoutMs,
-      });
+      let navResponse: Awaited<ReturnType<Page["goto"]>>;
+      try {
+        navResponse = await tempPage.goto(targetUrl.toString(), {
+          waitUntil: "domcontentloaded",
+          timeout: timeoutMs,
+        });
+      } catch (navErr) {
+        const msg = navErr instanceof Error ? navErr.message : String(navErr);
+        const isTransientNetworkChange =
+          msg.includes("ERR_NETWORK_CHANGED") || msg.includes("ERR_ABORTED");
+        if (!isTransientNetworkChange) {
+          throw navErr;
+        }
+        await new Promise((r) => setTimeout(r, 500));
+        navResponse = await tempPage.goto(targetUrl.toString(), {
+          waitUntil: "domcontentloaded",
+          timeout: timeoutMs,
+        });
+      }
 
       const status = navResponse?.status() ?? 200;
       const contentType = navResponse?.headers()["content-type"] ?? "text/html";

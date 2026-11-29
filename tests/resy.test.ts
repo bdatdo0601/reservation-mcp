@@ -64,6 +64,30 @@ describe("ResyAdapter (recorded fixtures)", () => {
       price_range: "$$$$",
       rating: 4.8,
     });
+
+    // Matched NJ metro city sends local coordinates + 24,140m radius
+    const weehawkenAdapter = createAdapter((_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        geo?: { latitude: number; longitude: number; radius: number };
+        query?: string;
+      };
+      expect(body.geo).toEqual({ latitude: 40.7695, longitude: -74.0204, radius: 24_140 });
+      expect(body.query).toBe("hot pot");
+      return new Response(JSON.stringify(loadFixture("venuesearch.json")), { status: 200 });
+    });
+    await weehawkenAdapter.searchRestaurants({ query: "hot pot", location: "Weehawken NJ" });
+
+    // Unknown town omits geo and appends location to query instead of defaulting to Manhattan
+    const unknownCityAdapter = createAdapter((_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        geo?: unknown;
+        query?: string;
+      };
+      expect(body.geo).toBeUndefined();
+      expect(body.query).toBe("hot pot Burlington VT");
+      return new Response(JSON.stringify(loadFixture("venuesearch.json")), { status: 200 });
+    });
+    await unknownCityAdapter.searchRestaurants({ query: "hot pot", location: "Burlington VT" });
   });
 
   it("checks availability and sorts by preferred_time", async () => {

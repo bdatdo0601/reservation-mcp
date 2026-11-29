@@ -13,7 +13,11 @@ import {
   type StoredPreviewPayload,
   type TimeSlot,
 } from "../types.js";
-import { resolveLocationCoordinates, type ResyClient, type ResyVenueSlot } from "./client.js";
+import {
+  resolveLocationCoordinatesDetailed,
+  type ResyClient,
+  type ResyVenueSlot,
+} from "./client.js";
 
 function formatPriceRange(priceRange?: number): string | undefined {
   if (!priceRange || priceRange < 1) return undefined;
@@ -113,14 +117,23 @@ export class ResyAdapter implements PlatformAdapter {
   }
 
   async searchRestaurants(input: SearchInput): Promise<Restaurant[]> {
-    const coords = resolveLocationCoordinates(input.location);
-    const data = await this.client.searchVenues({
-      lat: coords.lat,
-      lng: coords.lng,
-      day: input.date,
-      partySize: input.partySize ?? 2,
-      query: input.query,
-    });
+    const coords = resolveLocationCoordinatesDetailed(input.location);
+    const data = await this.client.searchVenues(
+      coords.matched
+        ? {
+            lat: coords.lat,
+            lng: coords.lng,
+            radiusMeters: 24_140,
+            day: input.date,
+            partySize: input.partySize ?? 2,
+            query: input.query,
+          }
+        : {
+            day: input.date,
+            partySize: input.partySize ?? 2,
+            query: `${input.query} ${input.location}`.trim(),
+          },
+    );
 
     const hits = data.search?.hits ?? [];
     const out: Restaurant[] = [];
