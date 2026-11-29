@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { OpenTableAdapter } from "../src/platforms/opentable/adapter.js";
 import type { CdpFetchInit, CdpFetchResult, OpenTableCdpSession } from "../src/platforms/opentable/cdp.js";
-import { OpenTableClient } from "../src/platforms/opentable/client.js";
+import { OpenTableClient, extractCsrfTokenFromHtml } from "../src/platforms/opentable/client.js";
 import { TokenBucketRateLimiter } from "../src/rate-limit.js";
 
 function loadFixture(name: string): string {
@@ -11,6 +11,7 @@ function loadFixture(name: string): string {
 
 function createMockCdp(
   handler: (pathOrUrl: string, init?: CdpFetchInit) => CdpFetchResult,
+  csrfToken = "ot-csrf-test-token",
 ): OpenTableCdpSession {
   return {
     async fetchSameOrigin(pathOrUrl, init) {
@@ -19,11 +20,53 @@ function createMockCdp(
     async getActiveTabStatus() {
       return { connected: true, pageUrl: "https://www.opentable.com/" };
     },
+    async getCsrfToken() {
+      return csrfToken;
+    },
     async close() {},
   };
 }
 
 describe("OpenTableAdapter (recorded fixtures)", () => {
+  it("extracts CSRF token from HTML and attaches x-csrf-token on GraphQL/booking POSTs", async () => {
+    expect(
+      extractCsrfTokenFromHtml('<html><head><meta name="csrf-token" content="meta_tok_123"></head></html>'),
+    ).toBe("meta_tok_123");
+    expect(
+      extractCsrfTokenFromHtml('<script>window.__INITIAL_STATE__ = {"csrfToken":"state_tok_456"};</script>'),
+    ).toBe("state_tok_456");
+
+    const seenHeaders: Array<Record<string, string> | undefined> = [];
+    const cdp = createMockCdp((pathOrUrl, init) => {
+      seenHeaders.push(init?.headers);
+      if (pathOrUrl.includes("opname=Autocomplete")) {
+        return {
+          status: 200,
+          contentType: "application/json",
+          url: "https://www.opentable.com/dapi/fe/gql?opname=Autocomplete",
+          bodyText: loadFixture("autocomplete.json"),
+        };
+      }
+      return {
+        status: 200,
+        contentType: "application/json",
+        url: "https://www.opentable.com/dapi/booking/make-reservation",
+        bodyText: JSON.stringify({ confirmationNumber: "OT-1" }),
+      };
+    }, "live_csrf_789");
+
+    const client = new OpenTableClient({
+      baseUrl: "https://www.opentable.com",
+      cdpSession: cdp,
+      rateLimiter: new TokenBucketRateLimiter({ maxPerMinute: 30 }),
+    });
+    await client.graphql("Autocomplete", { term: "Balthazar" });
+    await client.postBookingJson("/dapi/booking/make-reservation", { restaurantId: 24680 }, "https://www.opentable.com");
+
+    expect(seenHeaders[0]?.["x-csrf-token"]).toBe("live_csrf_789");
+    expect(seenHeaders[1]?.["x-csrf-token"]).toBe("live_csrf_789");
+  });
+
   it("parses GraphQL autocomplete, availability, and SSR dining-dashboard", async () => {
     const cdp = createMockCdp((pathOrUrl) => {
       if (pathOrUrl.includes("opname=Autocomplete")) {

@@ -1,0 +1,25 @@
+{
+  "search": {
+    "hits": [
+      {
+        "id": { "resy": 54602 },
+        "objectID": "54602",
+        "name": "Carbone",
+        "neighborhood": "Greenwich Village",
+        "locality": "New York",
+        "cuisine": ["Italian", "American"],
+        "price_range_id": 4,
+        "rating": {
+          "average": 4.8,
+          "count": 12000
+        },
+        "url_slug": "carbone",
+        "location": {
+          "code": "ny",
+          "name": "New York",
+          "url_slug": "new-york-ny"
+        }
+      }
+    ]
+  }
+}

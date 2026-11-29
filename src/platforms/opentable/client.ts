@@ -151,6 +151,26 @@ export function extractSsrState(html: string): Record<string, unknown> | null {
   return null;
 }
 
+export function extractCsrfTokenFromHtml(html: string): string | undefined {
+  const metaMatch =
+    /<meta[^>]+name=["']csrf-token["'][^>]+content=["']([^"']+)["']/i.exec(html) ??
+    /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']csrf-token["']/i.exec(html);
+  if (metaMatch?.[1]?.trim()) {
+    return metaMatch[1].trim();
+  }
+
+  const inlineJsonMatch = /["']csrfToken["']\s*:\s*["']([^"']+)["']/i.exec(html);
+  if (inlineJsonMatch?.[1]?.trim()) {
+    return inlineJsonMatch[1].trim();
+  }
+
+  const state = extractSsrState(html);
+  if (state && typeof state.csrfToken === "string" && state.csrfToken.trim()) {
+    return state.csrfToken.trim();
+  }
+  return undefined;
+}
+
 export interface OpenTableAutocompleteItem {
   rid?: number | string;
   id?: number | string;
@@ -235,14 +255,20 @@ export class OpenTableClient {
   ): Promise<T> {
     this.rateLimiter.consumeOrThrow("opentable");
     const body = JSON.stringify(buildPersistedQueryBody(operation, variables, this.env));
+    const csrfToken = await this.cdp.getCsrfToken?.();
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "ot-page-type": "restprofile",
+    };
+    if (csrfToken) {
+      headers["x-csrf-token"] = csrfToken;
+    }
 
     const resp = await this.cdp.fetchSameOrigin(`/dapi/fe/gql?opname=${operation}`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        "ot-page-type": "restprofile",
-      },
+      headers,
       body,
     });
 
@@ -306,12 +332,18 @@ export class OpenTableClient {
     bookingUrl: string,
   ): Promise<T> {
     this.rateLimiter.consumeOrThrow("opentable");
+    const csrfToken = await this.cdp.getCsrfToken?.();
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    };
+    if (csrfToken) {
+      headers["x-csrf-token"] = csrfToken;
+    }
+
     const resp = await this.cdp.fetchSameOrigin(path, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
+      headers,
       body: JSON.stringify(payload),
     });
 

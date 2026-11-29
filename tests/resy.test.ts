@@ -37,11 +37,13 @@ describe("ResyAdapter (recorded fixtures)", () => {
     expect(health.details).toContain("1 saved payment method");
   });
 
-  it("searches restaurants and normalizes IDs", async () => {
-    const adapter = createAdapter((url) => {
-      expect(url.pathname).toBe("/4/find");
-      expect(url.searchParams.get("query")).toBe("Carbone");
-      return new Response(JSON.stringify(loadFixture("find.json")), { status: 200 });
+  it("searches restaurants via POST /3/venuesearch/search and normalizes IDs", async () => {
+    const adapter = createAdapter((url, init) => {
+      expect(url.pathname).toBe("/3/venuesearch/search");
+      expect(init?.method).toBe("POST");
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      expect(body.query).toBe("Carbone");
+      return new Response(JSON.stringify(loadFixture("venuesearch.json")), { status: 200 });
     });
 
     const results = await adapter.searchRestaurants({
@@ -58,7 +60,9 @@ describe("ResyAdapter (recorded fixtures)", () => {
       raw_id: "54602",
       name: "Carbone",
       neighborhood: "Greenwich Village",
+      cuisine: "Italian, American",
       price_range: "$$$$",
+      rating: 4.8,
     });
   });
 

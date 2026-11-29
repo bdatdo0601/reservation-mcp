@@ -114,37 +114,38 @@ export class ResyAdapter implements PlatformAdapter {
 
   async searchRestaurants(input: SearchInput): Promise<Restaurant[]> {
     const coords = resolveLocationCoordinates(input.location);
-    const data = await this.client.find({
+    const data = await this.client.searchVenues({
       lat: coords.lat,
       lng: coords.lng,
-      day: input.date ?? defaultSearchDate(),
+      day: input.date,
       partySize: input.partySize ?? 2,
       query: input.query,
     });
 
-    const venues = data.results?.venues ?? [];
+    const hits = data.search?.hits ?? [];
     const out: Restaurant[] = [];
 
-    for (const item of venues) {
-      const rawId = item.venue?.id?.resy;
-      const name = item.venue?.name;
+    for (const hit of hits) {
+      const rawId = hit.id?.resy ?? hit.objectID;
+      const name = hit.name;
       if (rawId === undefined || !name) continue;
 
-      const slug = item.venue?.url_slug ?? item.venue?.location?.url_slug;
-      const locality = item.venue?.location?.locality;
-      const url = slug
-        ? `https://resy.com/cities/${(locality ?? "ny").toLowerCase().replace(/\s+/g, "-")}/venues/${slug}`
+      const citySlug = hit.location?.url_slug ?? hit.location?.code ?? "new-york-ny";
+      const url = hit.url_slug
+        ? `https://resy.com/cities/${citySlug}/venues/${hit.url_slug}`
         : undefined;
+      const rating =
+        typeof hit.rating === "number" ? hit.rating : hit.rating?.average;
 
       out.push({
         id: formatRestaurantId("resy", rawId),
         platform: "resy",
         raw_id: String(rawId),
         name,
-        neighborhood: item.venue?.location?.neighborhood || locality || undefined,
-        cuisine: item.venue?.cuisine?.map((c) => c.name).filter(Boolean).join(", ") || item.venue?.type || undefined,
-        price_range: formatPriceRange(item.venue?.price_range),
-        rating: item.venue?.rating,
+        neighborhood: hit.neighborhood || hit.locality || hit.location?.name || undefined,
+        cuisine: hit.cuisine?.filter(Boolean).join(", ") || undefined,
+        price_range: formatPriceRange(hit.price_range_id),
+        rating,
         url,
       });
     }

@@ -103,6 +103,29 @@ export interface ResyFindResponse {
   };
 }
 
+export interface ResyVenueSearchHit {
+  id?: { resy?: number | string };
+  objectID?: string;
+  name?: string;
+  neighborhood?: string;
+  locality?: string;
+  cuisine?: string[];
+  price_range_id?: number;
+  rating?: number | { average?: number; count?: number };
+  url_slug?: string;
+  location?: {
+    code?: string;
+    name?: string;
+    url_slug?: string;
+  };
+}
+
+export interface ResyVenueSearchResponse {
+  search?: {
+    hits?: ResyVenueSearchHit[];
+  };
+}
+
 export interface ResyDetailsResponse {
   book_token?: {
     value?: string;
@@ -258,6 +281,7 @@ export class ResyClient {
     options: {
       query?: Record<string, string | number | undefined>;
       formBody?: Record<string, string>;
+      jsonBody?: Record<string, unknown>;
       requireAuth?: boolean;
       slotOperation?: boolean;
     } = {},
@@ -292,6 +316,7 @@ export class ResyClient {
     options: {
       query?: Record<string, string | number | undefined>;
       formBody?: Record<string, string>;
+      jsonBody?: Record<string, unknown>;
       requireAuth?: boolean;
       slotOperation?: boolean;
     },
@@ -316,6 +341,9 @@ export class ResyClient {
       headers["Content-Type"] = "application/x-www-form-urlencoded";
       const params = new URLSearchParams(options.formBody);
       body = params.toString();
+    } else if (options.jsonBody) {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(options.jsonBody);
     }
 
     const startMs = Date.now();
@@ -450,6 +478,36 @@ export class ResyClient {
         query: params.query,
         venue_id: params.venueId,
       },
+      requireAuth: false,
+    });
+  }
+
+  async searchVenues(params: {
+    lat: number;
+    lng: number;
+    query: string;
+    day?: string;
+    partySize?: number;
+    perPage?: number;
+  }): Promise<ResyVenueSearchResponse> {
+    const jsonBody: Record<string, unknown> = {
+      geo: {
+        latitude: params.lat,
+        longitude: params.lng,
+      },
+      query: params.query,
+      per_page: params.perPage ?? 10,
+      types: ["venue"],
+    };
+    if (params.day) {
+      jsonBody.slot_filter = {
+        day: params.day,
+        party_size: params.partySize ?? 2,
+      };
+    }
+
+    return this.requestJson<ResyVenueSearchResponse>("POST", "/3/venuesearch/search", {
+      jsonBody,
       requireAuth: false,
     });
   }

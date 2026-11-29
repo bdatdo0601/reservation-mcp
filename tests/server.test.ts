@@ -43,6 +43,9 @@ describe("MCP Server end-to-end integration", () => {
       if (url.pathname === "/2/user") {
         return new Response(loadResyFixture("user.json"), { status: 200 });
       }
+      if (url.pathname === "/3/venuesearch/search" && init?.method === "POST") {
+        return new Response(loadResyFixture("venuesearch.json"), { status: 200 });
+      }
       if (url.pathname === "/4/find") {
         return new Response(loadResyFixture("find.json"), { status: 200 });
       }

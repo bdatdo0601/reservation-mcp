@@ -1,6 +1,7 @@
 import { chromium, type Browser, type Page } from "playwright-core";
 import { resolveCdpEndpoint } from "../../auth/cdp-endpoint.js";
 import { logStderr, ReservationError } from "../../errors.js";
+import { extractCsrfTokenFromHtml } from "./client.js";
 
 export interface CdpFetchInit {
   method?: "GET" | "POST";
@@ -18,6 +19,7 @@ export interface CdpFetchResult {
 export interface OpenTableCdpSession {
   fetchSameOrigin(pathOrUrl: string, init?: CdpFetchInit): Promise<CdpFetchResult>;
   getActiveTabStatus(): Promise<{ connected: boolean; pageUrl?: string }>;
+  getCsrfToken?(): Promise<string | undefined>;
   close(): Promise<void>;
 }
 
@@ -40,6 +42,7 @@ export class PlaywrightCdpSession implements OpenTableCdpSession {
   private browser: Browser | null = null;
   private page: Page | null = null;
   private ownsPage = false;
+  private csrfToken?: string;
 
   constructor(options: PlaywrightCdpOptions) {
     this.cdpUrl = options.cdpUrl;
@@ -121,6 +124,63 @@ export class PlaywrightCdpSession implements OpenTableCdpSession {
     };
   }
 
+  async getCsrfToken(): Promise<string | undefined> {
+    if (this.csrfToken) {
+      return this.csrfToken;
+    }
+
+    const page = await this.ensurePage();
+    try {
+      const fromDom = await page.evaluate(() => {
+        const meta = document.querySelector('meta[name="csrf-token"]')?.getAttribute("content");
+        if (meta && meta.trim()) return meta.trim();
+
+        const win = window as unknown as {
+          __INITIAL_STATE__?: { csrfToken?: unknown };
+        };
+        if (typeof win.__INITIAL_STATE__?.csrfToken === "string" && win.__INITIAL_STATE__.csrfToken.trim()) {
+          return win.__INITIAL_STATE__.csrfToken.trim();
+        }
+
+        const html = document.documentElement?.innerHTML ?? "";
+        const match = /["']csrfToken["']\s*:\s*["']([^"']+)["']/i.exec(html);
+        if (match?.[1]) return match[1].trim();
+
+        for (const part of document.cookie.split(";")) {
+          const [rawName, ...rest] = part.trim().split("=");
+          const lower = rawName?.toLowerCase();
+          if (lower === "csrftoken" || lower === "ot_csrf" || lower === "x-csrf-token") {
+            const val = decodeURIComponent(rest.join("=")).trim();
+            if (val) return val;
+          }
+        }
+        return undefined;
+      });
+      if (fromDom) {
+        this.csrfToken = fromDom;
+        return fromDom;
+      }
+    } catch {
+      // Fall back to fetching / HTML below
+    }
+
+    try {
+      const homeResp = await this.fetchSameOrigin("/", {
+        method: "GET",
+        headers: { Accept: "text/html,application/xhtml+xml" },
+      });
+      const extracted = extractCsrfTokenFromHtml(homeResp.bodyText);
+      if (extracted) {
+        this.csrfToken = extracted;
+        return extracted;
+      }
+    } catch {
+      // Return undefined gracefully
+    }
+
+    return undefined;
+  }
+
   async fetchSameOrigin(pathOrUrl: string, init: CdpFetchInit = {}): Promise<CdpFetchResult> {
     const targetUrl = pathOrUrl.startsWith("http")
       ? new URL(pathOrUrl)
@@ -187,6 +247,7 @@ export class PlaywrightCdpSession implements OpenTableCdpSession {
     }
     this.page = null;
     this.ownsPage = false;
+    this.csrfToken = undefined;
 
     if (this.browser) {
       // Closing a connectOverCDP Browser disconnects the CDP client without closing the user's Chrome.
