@@ -19,7 +19,7 @@ export interface ResyAuthResolverOptions {
   now?: () => number;
   readOpSecret?: (opRef: string) => Promise<string | undefined>;
   readEnvOrKeychain?: (envToken?: string) => Promise<{ token?: string; source: "env" | "keychain" | "none" }>;
-  readFromCdp?: (cdpUrl: string) => Promise<string | undefined>;
+  readFromCdp?: (cdpUrl: string, excludeTokens?: Set<string>) => Promise<string | undefined>;
 }
 
 /**
@@ -40,9 +40,13 @@ export class ResyAuthResolver {
   private readonly readEnvOrKeychainFn: (
     envToken?: string,
   ) => Promise<{ token?: string; source: "env" | "keychain" | "none" }>;
-  private readonly readFromCdpFn: (cdpUrl: string) => Promise<string | undefined>;
+  private readonly readFromCdpFn: (
+    cdpUrl: string,
+    excludeTokens?: Set<string>,
+  ) => Promise<string | undefined>;
 
   private cached?: { result: ResolvedResyAuth; expiresAtMs: number };
+  private readonly rejectedTokens = new Set<string>();
 
   constructor(options: ResyAuthResolverOptions = {}) {
     this.envToken = options.envToken?.trim() || undefined;
@@ -60,7 +64,20 @@ export class ResyAuthResolver {
     this.readEnvOrKeychainFn =
       options.readEnvOrKeychain ?? ((envTok) => resolveEnvOrKeychain(envTok));
     this.readFromCdpFn =
-      options.readFromCdp ?? ((url) => extractResyTokenFromCdp(url));
+      options.readFromCdp ??
+      ((url, excludeTokens) => extractResyTokenFromCdp(url, { excludeTokens }));
+  }
+
+  markRejected(token: string): void {
+    const trimmed = token.trim();
+    if (!trimmed) return;
+    if (this.rejectedTokens.size >= 20) {
+      const oldest = this.rejectedTokens.values().next().value;
+      if (oldest !== undefined) {
+        this.rejectedTokens.delete(oldest);
+      }
+    }
+    this.rejectedTokens.add(trimmed);
   }
 
   invalidate(): void {
@@ -72,7 +89,12 @@ export class ResyAuthResolver {
     skipEnvFallback?: boolean;
   } = {}): Promise<ResolvedResyAuth> {
     const currentNow = this.now();
-    if (!options.forceRefresh && this.cached && currentNow < this.cached.expiresAtMs) {
+    if (
+      !options.forceRefresh &&
+      this.cached &&
+      currentNow < this.cached.expiresAtMs &&
+      (!this.cached.result.token || !this.rejectedTokens.has(this.cached.result.token))
+    ) {
       return this.cached.result;
     }
 
@@ -80,7 +102,7 @@ export class ResyAuthResolver {
 
     if (this.opRef) {
       const opToken = await this.readOpSecretFn(this.opRef);
-      if (opToken) {
+      if (opToken && !this.rejectedTokens.has(opToken)) {
         resolved = { token: opToken, source: "1password" };
       }
     }
@@ -88,14 +110,20 @@ export class ResyAuthResolver {
     if (!resolved.token) {
       const envArg = options.skipEnvFallback ? undefined : this.envToken;
       const envOrKc = await this.readEnvOrKeychainFn(envArg);
-      if (envOrKc.token) {
+      if (envOrKc.token && !this.rejectedTokens.has(envOrKc.token)) {
         resolved = { token: envOrKc.token, source: envOrKc.source };
+      } else if (envArg && envOrKc.source === "env") {
+        // Static env token was rejected; also check Keychain if available.
+        const kcOnly = await this.readEnvOrKeychainFn(undefined);
+        if (kcOnly.token && !this.rejectedTokens.has(kcOnly.token)) {
+          resolved = { token: kcOnly.token, source: kcOnly.source };
+        }
       }
     }
 
     if (!resolved.token && this.allowCdpFallback && this.chromeCdpUrl) {
-      const cdpToken = await this.readFromCdpFn(this.chromeCdpUrl);
-      if (cdpToken) {
+      const cdpToken = await this.readFromCdpFn(this.chromeCdpUrl, this.rejectedTokens);
+      if (cdpToken && !this.rejectedTokens.has(cdpToken)) {
         resolved = { token: cdpToken, source: "chrome_cdp" };
       }
     }
@@ -113,11 +141,12 @@ export class ResyAuthResolver {
   }
 
   /**
-   * Called once after a 401/419 response. Clears cache and re-resolves from live sources
-   * (skipping static env var so a stale RESY_AUTH_TOKEN never masks a refreshed Keychain/1P/CDP token).
+   * Called once after a 401/419 response. Marks `failedToken` rejected so stale
+   * env/Keychain/1Password values are bypassed and resolution falls through to live Chrome CDP.
    * Returns the refreshed auth only if it differs from `failedToken`.
    */
   async refreshAfterAuthFailure(failedToken: string): Promise<ResolvedResyAuth | null> {
+    this.markRejected(failedToken);
     this.invalidate();
     const fresh = await this.resolve({
       forceRefresh: true,

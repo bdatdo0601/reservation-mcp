@@ -253,6 +253,7 @@ export function findResyTokenInStorage(
 
 export interface ResyCdpExtractOptions {
   timeoutMs?: number;
+  excludeTokens?: Set<string>;
 }
 
 export interface ResyCdpExtractResult {
@@ -269,9 +270,10 @@ export interface ResyCdpExtractResult {
 async function captureResyTokenFromTempTab(
   context: BrowserContext,
   timeoutMs: number,
+  excludeTokens?: Set<string>,
 ): Promise<ResyTokenCandidate | undefined> {
   let tempPage: Page | null = null;
-  const captureBudgetMs = Math.min(timeoutMs, 10_000);
+  const captureBudgetMs = Math.min(timeoutMs, 12_000);
 
   try {
     tempPage = await context.newPage();
@@ -281,13 +283,14 @@ async function captureResyTokenFromTempTab(
     });
 
     let settled = false;
-    const acceptToken = (rawToken: string, keyName: string) => {
-      if (settled) return;
+    let fallbackCandidate: ResyTokenCandidate | undefined;
+
+    const toCandidate = (rawToken: string, keyName: string): ResyTokenCandidate | undefined => {
       const cleaned = rawToken.trim();
-      if (!looksLikeJwtOrToken(cleaned)) return;
-      settled = true;
+      if (!looksLikeJwtOrToken(cleaned)) return undefined;
+      if (excludeTokens?.has(cleaned)) return undefined;
       const jwt = inspectJwtExpiry(cleaned);
-      resolveCaptured({
+      return {
         token: cleaned,
         sourceKind: "network_header",
         keyName,
@@ -295,7 +298,15 @@ async function captureResyTokenFromTempTab(
         jwtExpIso: jwt.jwtExpIso,
         isExpired: jwt.isExpired,
         priority: jwt.isExpired ? 4 : 0,
-      });
+      };
+    };
+
+    const acceptVerifiedToken = (rawToken: string, keyName: string) => {
+      if (settled) return;
+      const cand = toCandidate(rawToken, keyName);
+      if (!cand) return;
+      settled = true;
+      resolveCaptured(cand);
     };
 
     tempPage.on("request", (req) => {
@@ -303,32 +314,44 @@ async function captureResyTokenFromTempTab(
       if (!reqUrl.includes("api.resy.com")) return;
       const headers = req.headers();
       const authHeader = headers["x-resy-auth-token"] ?? headers["x-resy-universal-auth"];
-      if (authHeader) {
-        acceptToken(authHeader, "x-resy-auth-token");
+      if (authHeader && !fallbackCandidate) {
+        fallbackCandidate = toCandidate(authHeader, "x-resy-auth-token");
       }
     });
 
     tempPage.on("response", (res) => {
       const resUrl = res.url();
-      if (!resUrl.includes("api.resy.com") || !resUrl.includes("/auth") || !res.ok()) return;
-      void res
-        .json()
-        .then((body: unknown) => {
-          if (body && typeof body === "object") {
-            const rec = body as Record<string, unknown>;
-            const tok = rec.token ?? rec.auth_token;
-            if (typeof tok === "string") {
-              acceptToken(tok, "auth_response.token");
+      if (!resUrl.includes("api.resy.com")) return;
+      const status = res.status();
+      if (status < 200 || status >= 300) return;
+
+      const reqHeaders = res.request().headers();
+      const verifiedHeader = reqHeaders["x-resy-auth-token"] ?? reqHeaders["x-resy-universal-auth"];
+      if (verifiedHeader) {
+        acceptVerifiedToken(verifiedHeader, "x-resy-auth-token");
+        return;
+      }
+
+      if (resUrl.includes("/auth")) {
+        void res
+          .json()
+          .then((body: unknown) => {
+            if (body && typeof body === "object") {
+              const rec = body as Record<string, unknown>;
+              const tok = rec.token ?? rec.auth_token;
+              if (typeof tok === "string") {
+                acceptVerifiedToken(tok, "auth_response.token");
+              }
             }
-          }
-        })
-        .catch(() => {});
+          })
+          .catch(() => {});
+      }
     });
 
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
-        resolveCaptured(undefined);
+        resolveCaptured(fallbackCandidate);
       }
     }, captureBudgetMs);
 
@@ -420,14 +443,21 @@ export async function extractResyTokenFromCdpDetailed(
         }
       }
 
-      allCandidates.push(...findResyTokenCandidates(resyCookies, storageEntries));
+      const filtered = findResyTokenCandidates(resyCookies, storageEntries).filter(
+        (c) => !options.excludeTokens?.has(c.token),
+      );
+      allCandidates.push(...filtered);
     }
 
     const hasLiveAccessCandidate = allCandidates.some((c) => !c.isExpired);
     if (!hasLiveAccessCandidate) {
       const targetCtx = resyContext ?? browser.contexts()[0];
       if (targetCtx) {
-        const netCandidate = await captureResyTokenFromTempTab(targetCtx, timeoutMs);
+        const netCandidate = await captureResyTokenFromTempTab(
+          targetCtx,
+          timeoutMs,
+          options.excludeTokens,
+        );
         if (netCandidate) {
           allCandidates.unshift(netCandidate);
         }

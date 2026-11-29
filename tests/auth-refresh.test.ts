@@ -305,4 +305,56 @@ describe("ResyAuthResolver & single-shot refresh on 401/419", () => {
       httpStatus: 401,
     });
   });
+
+  it("skips rejected stale Keychain token and falls back to live Chrome CDP token", async () => {
+    let now = 2_000_000;
+    let keychainToken = "expired-keychain-token";
+    const cdpToken = "fresh-chrome-cdp-token";
+    const seenTokens: string[] = [];
+
+    const resolver = new ResyAuthResolver({
+      allowCdpFallback: true,
+      chromeCdpUrl: "http://127.0.0.1:9222",
+      cacheTtlMs: 300_000,
+      now: () => now,
+      readEnvOrKeychain: async () => ({ token: keychainToken, source: "keychain" }),
+      readFromCdp: async (_url, excludeTokens) =>
+        excludeTokens?.has(cdpToken) ? undefined : cdpToken,
+    });
+
+    const client = new ResyClient({
+      baseUrl: "https://api.resy.com",
+      apiKey: "test-public-key",
+      timeoutMs: 5_000,
+      rateLimiter: new TokenBucketRateLimiter({ maxPerMinute: 30 }),
+      authResolver: resolver,
+      fetchImpl: async (_input, init) => {
+        const headers = init?.headers as Record<string, string>;
+        const tok = headers["x-resy-auth-token"] ?? "";
+        seenTokens.push(tok);
+        if (tok === "expired-keychain-token") {
+          return new Response("{}", { status: 419 });
+        }
+        return new Response(
+          JSON.stringify({ id: 2, payment_methods: [{ id: 555, is_default: true }] }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const user = await client.getUser();
+    expect(user.id).toBe(2);
+    expect(seenTokens).toEqual(["expired-keychain-token", "fresh-chrome-cdp-token"]);
+
+    // After cache expires, rejected Keychain token stays skipped and CDP token is used directly
+    now += 300_001;
+    expect(await resolver.resolve()).toEqual({ token: cdpToken, source: "chrome_cdp" });
+
+    // Once Keychain is updated to a brand-new token, resolver picks it up again
+    keychainToken = "brand-new-keychain-token";
+    expect(await resolver.resolve({ forceRefresh: true })).toEqual({
+      token: "brand-new-keychain-token",
+      source: "keychain",
+    });
+  });
 });
