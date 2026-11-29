@@ -1,0 +1,27 @@
+{
+  "data": {
+    "availability": [
+      {
+        "restaurantId": 24680,
+        "restaurantName": "Balthazar",
+        "timeslots": [
+          {
+            "timeOffsetMinutes": -15,
+            "slotAvailabilityToken": "ot_avail_tok_1",
+            "slotHash": "hash_1845",
+            "type": "Dining Room",
+            "isMandatoryCreditCard": false
+          },
+          {
+            "timeOffsetMinutes": 30,
+            "slotAvailabilityToken": "ot_avail_tok_2",
+            "slotHash": "hash_1930",
+            "type": "Chef's Counter",
+            "isMandatoryCreditCard": true,
+            "cancellationFee": 25
+          }
+        ]
+      }
+    ]
+  }
+}

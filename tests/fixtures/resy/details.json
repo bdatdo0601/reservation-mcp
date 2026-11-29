@@ -1,0 +1,46 @@
+{
+  "book_token": {
+    "value": "book_token_fixture_xyz",
+    "date_expires": "2026-12-10T19:00:00Z"
+  },
+  "cancellation": {
+    "display": {
+      "policy": [
+        "Cancellations within 24 hours incur a $50.00 per guest fee."
+      ]
+    },
+    "fee": {
+      "amount": 50,
+      "display": {
+        "amount": "$50.00"
+      }
+    }
+  },
+  "payment": {
+    "config": {
+      "type": "Dining Room"
+    },
+    "amounts": {
+      "reservation_charge": 0,
+      "deposit": 0,
+      "cancellation_fee": 50
+    },
+    "comp": false
+  },
+  "user": {
+    "payment_methods": [
+      {
+        "id": 778899,
+        "is_default": true,
+        "provider_name": "Visa",
+        "display": "**** 4242",
+        "type": "card"
+      }
+    ]
+  },
+  "venue": {
+    "location": {
+      "name": "Carbone"
+    }
+  }
+}

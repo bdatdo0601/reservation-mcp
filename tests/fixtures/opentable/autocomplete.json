@@ -1,0 +1,25 @@
+{
+  "data": {
+    "autocomplete": {
+      "restaurants": [
+        {
+          "rid": 24680,
+          "name": "Balthazar",
+          "neighborhoodName": "SoHo",
+          "primaryCuisine": "French",
+          "priceBand": { "name": "$$$" },
+          "statistics": {
+            "reviews": {
+              "ratings": {
+                "overall": { "rating": 4.6 }
+              }
+            }
+          },
+          "urls": {
+            "profileLink": { "link": "/r/balthazar-new-york" }
+          }
+        }
+      ]
+    }
+  }
+}

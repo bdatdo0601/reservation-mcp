@@ -1,0 +1,14 @@
+{
+  "id": 1001,
+  "first_name": "Alex",
+  "last_name": "Diner",
+  "payment_methods": [
+    {
+      "id": 778899,
+      "is_default": true,
+      "provider_name": "Visa",
+      "display": "**** 4242",
+      "type": "card"
+    }
+  ]
+}

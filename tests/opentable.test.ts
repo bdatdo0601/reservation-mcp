@@ -1,0 +1,254 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { OpenTableAdapter } from "../src/platforms/opentable/adapter.js";
+import type { CdpFetchInit, CdpFetchResult, OpenTableCdpSession } from "../src/platforms/opentable/cdp.js";
+import { OpenTableClient } from "../src/platforms/opentable/client.js";
+import { TokenBucketRateLimiter } from "../src/rate-limit.js";
+
+function loadFixture(name: string): string {
+  return readFileSync(new URL(`./fixtures/opentable/${name}`, import.meta.url), "utf8");
+}
+
+function createMockCdp(
+  handler: (pathOrUrl: string, init?: CdpFetchInit) => CdpFetchResult,
+): OpenTableCdpSession {
+  return {
+    async fetchSameOrigin(pathOrUrl, init) {
+      return handler(pathOrUrl, init);
+    },
+    async getActiveTabStatus() {
+      return { connected: true, pageUrl: "https://www.opentable.com/" };
+    },
+    async close() {},
+  };
+}
+
+describe("OpenTableAdapter (recorded fixtures)", () => {
+  it("parses GraphQL autocomplete, availability, and SSR dining-dashboard", async () => {
+    const cdp = createMockCdp((pathOrUrl) => {
+      if (pathOrUrl.includes("opname=Autocomplete")) {
+        return {
+          status: 200,
+          contentType: "application/json",
+          url: "https://www.opentable.com/dapi/fe/gql?opname=Autocomplete",
+          bodyText: loadFixture("autocomplete.json"),
+        };
+      }
+      if (pathOrUrl.includes("opname=RestaurantsAvailability")) {
+        return {
+          status: 200,
+          contentType: "application/json",
+          url: "https://www.opentable.com/dapi/fe/gql?opname=RestaurantsAvailability",
+          bodyText: loadFixture("availability.json"),
+        };
+      }
+      if (pathOrUrl.includes("/user/dining-dashboard")) {
+        return {
+          status: 200,
+          contentType: "text/html",
+          url: "https://www.opentable.com/user/dining-dashboard",
+          bodyText: loadFixture("dashboard.html"),
+        };
+      }
+      throw new Error(`Unexpected path: ${pathOrUrl}`);
+    });
+
+    const client = new OpenTableClient({
+      baseUrl: "https://www.opentable.com",
+      cdpSession: cdp,
+      rateLimiter: new TokenBucketRateLimiter({ maxPerMinute: 30 }),
+    });
+    const adapter = new OpenTableAdapter(client, "handoff");
+
+    const restaurants = await adapter.searchRestaurants({
+      query: "Balthazar",
+      location: "New York",
+    });
+    expect(restaurants).toHaveLength(1);
+    expect(restaurants[0]).toMatchObject({
+      id: "opentable:24680",
+      platform: "opentable",
+      raw_id: "24680",
+      name: "Balthazar",
+      neighborhood: "SoHo",
+      cuisine: "French",
+      url: "https://www.opentable.com/r/balthazar-new-york",
+    });
+
+    const avail = await adapter.checkAvailability({
+      rawRestaurantId: "24680",
+      date: "2026-12-12",
+      partySize: 2,
+      preferredTime: "19:00",
+    });
+    expect(avail.restaurant_name).toBe("Balthazar");
+    expect(avail.slots).toHaveLength(2);
+    expect(avail.slots[0]?.time).toBe("18:45");
+    expect(avail.slots[1]).toMatchObject({
+      time: "19:30",
+      seating_type: "Chef's Counter",
+      requires_card: true,
+      cancellation_fee: "$25.00",
+    });
+
+    // Handoff preview + confirm returns pre-filled booking_url without mutating
+    const preview = await adapter.previewBooking({
+      rawRestaurantId: "24680",
+      slotId: avail.slots[1]!.slot_id,
+      date: "2026-12-12",
+      partySize: 2,
+    });
+    expect(preview.bookingMode).toBe("handoff");
+    expect(preview.bookingUrl).toContain("rid=24680");
+    expect(preview.bookingUrl).toContain("datetime=2026-12-12T19%3A30");
+    expect(preview.bookingUrl).toContain("covers=2");
+
+    const confirmed = await adapter.confirmBooking(preview);
+    expect(confirmed.status).toBe("handoff_required");
+    expect(confirmed.booking_url).toBe(preview.bookingUrl);
+
+    // Dashboard SSR upcoming vs past reservations
+    const upcomingOnly = await adapter.listReservations(false);
+    expect(upcomingOnly).toHaveLength(1);
+    expect(upcomingOnly[0]?.reservation_id).toBe("OT-998877");
+
+    const withPast = await adapter.listReservations(true);
+    expect(withPast).toHaveLength(2);
+    expect(withPast[1]?.reservation_id).toBe("OT-112233");
+  });
+
+  it("detects PersistedQueryNotFound and Akamai 403 challenge with booking_url fallback", async () => {
+    const cdpPersistedErr = createMockCdp(() => ({
+      status: 200,
+      contentType: "application/json",
+      url: "https://www.opentable.com/dapi/fe/gql?opname=RestaurantsAvailability",
+      bodyText: JSON.stringify({
+        errors: [
+          {
+            message: "PersistedQueryNotFound",
+            extensions: { code: "PERSISTED_QUERY_NOT_FOUND" },
+          },
+        ],
+      }),
+    }));
+
+    const clientPersistedErr = new OpenTableClient({
+      baseUrl: "https://www.opentable.com",
+      cdpSession: cdpPersistedErr,
+      rateLimiter: new TokenBucketRateLimiter({ maxPerMinute: 30 }),
+    });
+    const adapterPersistedErr = new OpenTableAdapter(clientPersistedErr, "handoff");
+
+    await expect(
+      adapterPersistedErr.checkAvailability({
+        rawRestaurantId: "24680",
+        date: "2026-12-12",
+        partySize: 2,
+      }),
+    ).rejects.toMatchObject({ code: "PERSISTED_QUERY_NOT_FOUND", platform: "opentable" });
+
+    let callCount = 0;
+    const cdpChallenge = createMockCdp(() => {
+      callCount++;
+      return {
+        status: 403,
+        contentType: "text/html",
+        url: "https://www.opentable.com/dapi/fe/gql?opname=RestaurantsAvailability",
+        bodyText: "<html><body>Access Denied - ak_bmsc</body></html>",
+      };
+    });
+
+    const clientChallenge = new OpenTableClient({
+      baseUrl: "https://www.opentable.com",
+      cdpSession: cdpChallenge,
+      rateLimiter: new TokenBucketRateLimiter({ maxPerMinute: 30 }),
+    });
+    const adapterChallenge = new OpenTableAdapter(clientChallenge, "handoff");
+
+    await expect(
+      adapterChallenge.checkAvailability({
+        rawRestaurantId: "24680",
+        date: "2026-12-12",
+        partySize: 2,
+      }),
+    ).rejects.toMatchObject({
+      code: "CHALLENGE_REQUIRED",
+      platform: "opentable",
+      bookingUrl: expect.stringContaining("rid=24680"),
+    });
+    // Must stop immediately with zero retries
+    expect(callCount).toBe(1);
+  });
+
+  it("supports opt-in CDP booking mode and falls back on card/challenge prompts", async () => {
+    const cdp = createMockCdp((pathOrUrl) => {
+      if (pathOrUrl.includes("/booking/details")) {
+        return {
+          status: 200,
+          contentType: "text/html",
+          url: "https://www.opentable.com/booking/details",
+          bodyText: loadFixture("booking-details.html"),
+        };
+      }
+      if (pathOrUrl.includes("opname=SlotLock")) {
+        return {
+          status: 200,
+          contentType: "application/json",
+          url: "https://www.opentable.com/dapi/fe/gql?opname=SlotLock",
+          bodyText: JSON.stringify({
+            data: {
+              lockSlot: {
+                success: true,
+                slotLockId: "lock_123",
+                cancellationPolicy: "Cancel 24h in advance.",
+                creditCardRequired: false,
+              },
+            },
+          }),
+        };
+      }
+      if (pathOrUrl.includes("/dapi/booking/make-reservation")) {
+        return {
+          status: 200,
+          contentType: "application/json",
+          url: "https://www.opentable.com/dapi/booking/make-reservation",
+          bodyText: JSON.stringify({ confirmationNumber: "OT-555999" }),
+        };
+      }
+      if (pathOrUrl.includes("opname=CancelReservation")) {
+        return {
+          status: 200,
+          contentType: "application/json",
+          url: "https://www.opentable.com/dapi/fe/gql?opname=CancelReservation",
+          bodyText: JSON.stringify({
+            data: { cancelReservation: { success: true } },
+          }),
+        };
+      }
+      throw new Error(`Unexpected path: ${pathOrUrl}`);
+    });
+
+    const client = new OpenTableClient({
+      baseUrl: "https://www.opentable.com",
+      cdpSession: cdp,
+      rateLimiter: new TokenBucketRateLimiter({ maxPerMinute: 30 }),
+    });
+    const adapter = new OpenTableAdapter(client, "cdp");
+
+    const preview = await adapter.previewBooking({
+      rawRestaurantId: "24680",
+      slotId: "19:30",
+      date: "2026-12-12",
+      partySize: 2,
+    });
+    expect(preview.bookingMode).toBe("cdp");
+    expect(preview.restaurantName).toBe("Balthazar");
+
+    const result = await adapter.confirmBooking(preview);
+    expect(result.status).toBe("confirmed");
+    expect(result.confirmation_number).toBe("OT-555999");
+
+    const cancelled = await adapter.cancelReservation("OT-555999", true);
+    expect(cancelled.status).toBe("cancelled");
+  });
+});

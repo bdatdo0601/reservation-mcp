@@ -1,0 +1,25 @@
+{
+  "reservations": [
+    {
+      "reservation_id": 888111,
+      "resy_token": "resy_tok_abc123",
+      "day": "2026-12-10",
+      "time_slot": "19:30:00",
+      "num_seats": 2,
+      "cancellation": {
+        "allowed": true
+      },
+      "config": {
+        "type": "Dining Room"
+      },
+      "venue": {
+        "id": 54602,
+        "name": "Carbone"
+      },
+      "status": {
+        "cancelled": false,
+        "label": "confirmed"
+      }
+    }
+  ]
+}

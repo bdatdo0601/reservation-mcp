@@ -1,0 +1,56 @@
+{
+  "results": {
+    "venues": [
+      {
+        "venue": {
+          "id": { "resy": 54602 },
+          "name": "Carbone",
+          "type": "Italian",
+          "cuisine": [{ "name": "Italian" }, { "name": "American" }],
+          "location": {
+            "neighborhood": "Greenwich Village",
+            "locality": "New York",
+            "url_slug": "carbone"
+          },
+          "price_range": 4,
+          "rating": 4.8,
+          "url_slug": "carbone"
+        },
+        "slots": [
+          {
+            "config": {
+              "id": 9101,
+              "token": "rgs://resy/54602/9101/2/2026-12-10/2026-12-10/19:30:00/2/Dining Room",
+              "type": "Dining Room"
+            },
+            "date": {
+              "start": "2026-12-10 19:30:00",
+              "end": "2026-12-10 21:30:00"
+            },
+            "payment": {
+              "is_paid": true,
+              "cancellation_fee": 50,
+              "deposit_fee": null
+            }
+          },
+          {
+            "config": {
+              "id": 9102,
+              "token": "rgs://resy/54602/9102/2/2026-12-10/2026-12-10/21:15:00/2/Patio",
+              "type": "Patio"
+            },
+            "date": {
+              "start": "2026-12-10 21:15:00",
+              "end": "2026-12-10 23:15:00"
+            },
+            "payment": {
+              "is_paid": false,
+              "cancellation_fee": null,
+              "deposit_fee": null
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
