@@ -9,6 +9,7 @@ import { writeOnePasswordSecret } from "../src/auth/onepassword.js";
 import { ResyAuthResolver } from "../src/auth/resy-auth.js";
 import { extractResyTokenFromCdpDetailed } from "../src/auth/resy-cdp.js";
 import { loadConfig } from "../src/config.js";
+import { ReservationError } from "../src/errors.js";
 import { ResyClient } from "../src/platforms/resy/client.js";
 import { TokenBucketRateLimiter } from "../src/rate-limit.js";
 
@@ -113,8 +114,11 @@ async function main(): Promise<void> {
 
   const opRef = parseFlagValue(args, "--op-ref") ?? config.resyAuthTokenOpRef;
   const fromChrome = args.includes("--from-chrome");
+  const skipVerify = args.includes("--no-verify");
 
   let token = "";
+  let verifiedPaymentCount: number | undefined;
+
   if (fromChrome) {
     process.stderr.write(
       `Reading signed-in Resy session from Chrome CDP (${config.chromeCdpUrl})...\n` +
@@ -123,16 +127,49 @@ async function main(): Promise<void> {
     const extracted = await extractResyTokenFromCdpDetailed(config.chromeCdpUrl, {
       timeoutMs: 20_000,
     });
-    token = extracted.token ?? "";
-    if (!token) {
+
+    if (extracted.candidates.length === 0) {
       process.stderr.write(
         [
-          "Error: Could not find a Resy auth token in Chrome.",
-          `Diagnostics: endpoint_source=${extracted.endpointSource ?? "none"}, found_resy_tab=${extracted.foundResyTab}, resy_cookies=${extracted.resyCookieCount}${extracted.error ? `, detail=${extracted.error}` : ""}`,
+          "Error: Could not find any Resy token candidates in Chrome.",
+          `Diagnostics: endpoint_source=${extracted.endpointSource ?? "none"}, found_resy_tab=${extracted.foundResyTab}, resy_cookies=${extracted.resyCookieCount}, cookie_names=[${extracted.resyCookieNames.join(",")}], storage_keys=[${extracted.resyStorageKeys.join(",")}]${extracted.error ? `, detail=${extracted.error}` : ""}`,
           "Make sure Chrome remote debugging is active (--remote-debugging-port=9222 or chrome://inspect/#remote-debugging) and you are signed into https://resy.com.",
         ].join("\n") + "\n",
       );
       process.exit(1);
+    }
+
+    if (skipVerify) {
+      token = extracted.candidates[0]!.token;
+    } else {
+      const attemptResults: string[] = [];
+      for (const cand of extracted.candidates.slice(0, 5)) {
+        const expLabel = cand.jwtExpIso ? ` exp=${cand.jwtExpIso}` : "";
+        const expiredLabel = cand.isExpired ? " expired=true" : "";
+        try {
+          verifiedPaymentCount = await verifyResyToken(cand.token, config);
+          token = cand.token;
+          process.stderr.write(
+            `Verified candidate ${cand.sourceKind}:${cand.keyName}${expLabel} (${verifiedPaymentCount} saved payment method${verifiedPaymentCount === 1 ? "" : "s"}).\n`,
+          );
+          break;
+        } catch (err) {
+          const code = err instanceof ReservationError ? `${err.code}${err.httpStatus ? `:${err.httpStatus}` : ""}` : "ERROR";
+          attemptResults.push(`${cand.sourceKind}:${cand.keyName}(${code}${expiredLabel}${expLabel})`);
+        }
+      }
+
+      if (!token) {
+        process.stderr.write(
+          [
+            "Error: Found Resy token candidate(s) in Chrome, but none passed GET /2/user verification.",
+            `Tested candidates: ${attemptResults.join(", ")}`,
+            `Diagnostics: endpoint_source=${extracted.endpointSource ?? "none"}, found_resy_tab=${extracted.foundResyTab}, cookie_names=[${extracted.resyCookieNames.join(",")}], storage_keys=[${extracted.resyStorageKeys.join(",")}]`,
+            "Please sign out and sign back into https://resy.com in Chrome, then re-run `npm run auth:resy:chrome`.",
+          ].join("\n") + "\n",
+        );
+        process.exit(1);
+      }
     }
   } else {
     token = await readTokenFromStdinOrPrompt();
@@ -143,10 +180,10 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  if (!args.includes("--no-verify")) {
-    const paymentCount = await verifyResyToken(token, config);
+  if (!skipVerify && verifiedPaymentCount === undefined) {
+    verifiedPaymentCount = await verifyResyToken(token, config);
     process.stderr.write(
-      `Verified Resy token against /2/user (${paymentCount} saved payment method${paymentCount === 1 ? "" : "s"}).\n`,
+      `Verified Resy token against /2/user (${verifiedPaymentCount} saved payment method${verifiedPaymentCount === 1 ? "" : "s"}).\n`,
     );
   }
 

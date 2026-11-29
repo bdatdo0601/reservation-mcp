@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { resolveCdpEndpoint } from "../src/auth/cdp-endpoint.js";
 import { readOnePasswordSecret, writeOnePasswordSecret } from "../src/auth/onepassword.js";
 import { ResyAuthResolver } from "../src/auth/resy-auth.js";
-import { findResyTokenInStorage } from "../src/auth/resy-cdp.js";
+import { findResyTokenCandidates, findResyTokenInStorage } from "../src/auth/resy-cdp.js";
 import { ResyClient } from "../src/platforms/resy/client.js";
 import { TokenBucketRateLimiter } from "../src/rate-limit.js";
 
@@ -51,6 +51,33 @@ describe("1Password CLI helpers", () => {
         "--vault",
         "Fleet-Agent",
         "auth_token=new-token-value",
+      ]);
+
+      // Falls back to `op item create` if item does not exist yet
+      const calls: string[][] = [];
+      await writeOnePasswordSecret("op://Fleet-Agent/Resy/auth_token", "created-token", {
+        serviceAccountTokenFile: tokenFile,
+        env: {},
+        opBinary: "/opt/homebrew/bin/op",
+        runner: async (_bin, args) => {
+          calls.push(args);
+          if (args[1] === "edit") {
+            throw new Error('"Resy" isn\'t an item in the "Fleet-Agent" vault.');
+          }
+          return { stdout: "", stderr: "" };
+        },
+      });
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toEqual([
+        "item",
+        "create",
+        "--category",
+        "API Credential",
+        "--title",
+        "Resy",
+        "--vault",
+        "Fleet-Agent",
+        "auth_token[password]=created-token",
       ]);
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
@@ -139,6 +166,45 @@ describe("findResyTokenInStorage", () => {
     expect(
       findResyTokenInStorage([], [{ key: "unrelated", value: "short" }]),
     ).toBeUndefined();
+  });
+
+  it("ranks non-expired authToken ahead of expired JWTs and skips analytics/WAF cookies", () => {
+    const makeJwt = (expSec: number) => {
+      const hdr = Buffer.from(JSON.stringify({ alg: "HS256" })).toString("base64url");
+      const pay = Buffer.from(JSON.stringify({ exp: expSec })).toString("base64url");
+      return `${hdr}.${pay}.sigpart123456`;
+    };
+
+    const nowMs = 1_800_000_000_000;
+    const expiredJwt = makeJwt(1_700_000_000);
+    const freshJwt = makeJwt(1_900_000_000);
+    const analyticsJwt = makeJwt(1_950_000_000);
+
+    const candidates = findResyTokenCandidates(
+      [
+        { name: "_ga", value: analyticsJwt, domain: ".resy.com" },
+        { name: "__cf_bm", value: analyticsJwt, domain: ".resy.com" },
+        { name: "other_jwt", value: expiredJwt, domain: ".resy.com" },
+        { name: "authToken", value: freshJwt, domain: ".resy.com" },
+      ],
+      [],
+      nowMs,
+    );
+
+    expect(candidates).toHaveLength(2);
+    expect(candidates[0]).toMatchObject({
+      token: freshJwt,
+      keyName: "authToken",
+      isExpired: false,
+      priority: 1,
+    });
+    expect(candidates[1]).toMatchObject({
+      token: expiredJwt,
+      keyName: "other_jwt",
+      isExpired: true,
+      priority: 4,
+    });
+    expect(candidates[1]?.jwtExpIso).toBe(new Date(1_700_000_000 * 1000).toISOString());
   });
 });
 

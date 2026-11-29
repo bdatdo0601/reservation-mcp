@@ -13,13 +13,23 @@ export interface StorageEntryLike {
   value: string;
 }
 
-const TOKEN_COOKIE_NAMES = [
+export interface ResyTokenCandidate {
+  token: string;
+  sourceKind: "cookie" | "storage";
+  keyName: string;
+  domain?: string;
+  isJwt: boolean;
+  jwtExpIso?: string;
+  isExpired: boolean;
+  priority: number;
+}
+
+const EXACT_AUTH_NAMES = new Set([
   "x-resy-auth-token",
   "resy_auth_token",
   "auth_token",
   "authtoken",
-  "token",
-];
+]);
 
 const TOKEN_STORAGE_KEYS = [
   "x-resy-auth-token",
@@ -31,9 +41,58 @@ const TOKEN_STORAGE_KEYS = [
   "user",
 ];
 
+const IGNORED_COOKIE_PREFIXES = [
+  "_ga",
+  "_gid",
+  "_fbp",
+  "_gcl_",
+  "ajs_",
+  "intercom",
+  "datadome",
+  "__cf",
+  "cf_",
+  "optanon",
+  "forter",
+  "amplitude",
+  "mp_",
+  "segment",
+  "g_state",
+];
+
+function isIgnoredCookieName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return IGNORED_COOKIE_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
 function isJwtString(value: string): boolean {
   const parts = value.trim().split(".");
   return value.trim().startsWith("eyJ") && parts.length === 3 && parts.every((p) => p.length > 0);
+}
+
+export function inspectJwtExpiry(
+  token: string,
+  nowMs = Date.now(),
+): { isJwt: boolean; jwtExpIso?: string; isExpired: boolean } {
+  if (!isJwtString(token)) {
+    return { isJwt: false, isExpired: false };
+  }
+
+  try {
+    const payloadB64 = token.trim().split(".")[1]!;
+    const decoded = Buffer.from(payloadB64, "base64url").toString("utf8");
+    const parsed = JSON.parse(decoded) as { exp?: unknown };
+    if (typeof parsed.exp === "number" && Number.isFinite(parsed.exp)) {
+      const expMs = parsed.exp * 1000;
+      return {
+        isJwt: true,
+        jwtExpIso: new Date(expMs).toISOString(),
+        isExpired: nowMs >= expMs,
+      };
+    }
+  } catch {
+    // Non-JSON payload or malformed base64url
+  }
+  return { isJwt: true, isExpired: false };
 }
 
 function looksLikeJwtOrToken(value: string): boolean {
@@ -72,56 +131,121 @@ function tryExtractTokenFromString(raw: string): string | undefined {
   return looksLikeJwtOrToken(unquoted) ? unquoted : undefined;
 }
 
+function decodeCookieValue(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 /**
- * Pure extraction helper so token discovery from cookies + web storage is unit-testable.
+ * Collects, ranks, and deduplicates Resy auth token candidates from cookies + web storage.
+ * Priority:
+ *  1 - non-expired exact auth cookie/storage name (authToken, auth_token, x-resy-auth-token, etc.)
+ *  2 - non-expired storage entry with auth/resy/token key or JSON field
+ *  3 - non-expired 3-part JWT cookie on *.resy.com (excluding analytics/WAF cookies)
+ *  4 - expired candidates (kept last for explicit diagnostics)
  */
-export function findResyTokenInStorage(
+export function findResyTokenCandidates(
   cookies: CdpCookieLike[],
   storageEntries: StorageEntryLike[],
-): string | undefined {
+  nowMs = Date.now(),
+): ResyTokenCandidate[] {
+  const candidates: ResyTokenCandidate[] = [];
   const resyCookies = cookies.filter(
     (c) => !c.domain || c.domain.toLowerCase().includes("resy.com"),
   );
 
   for (const cookie of resyCookies) {
+    if (isIgnoredCookieName(cookie.name)) continue;
     const lower = cookie.name.toLowerCase();
-    if (TOKEN_COOKIE_NAMES.includes(lower) || (lower.includes("resy") && lower.includes("auth"))) {
-      let decoded = cookie.value;
-      try {
-        decoded = decodeURIComponent(cookie.value);
-      } catch {
-        // Keep raw value if not valid percent-encoding
-      }
-      const token = tryExtractTokenFromString(decoded);
-      if (token) return token;
-    }
-  }
+    const decoded = decodeCookieValue(cookie.value);
+    const isExactName =
+      EXACT_AUTH_NAMES.has(lower) || (lower.includes("resy") && lower.includes("auth"));
 
-  // Secondary cookie pass: any Resy cookie containing a 3-part JWT (e.g. if Resy renames the cookie).
-  for (const cookie of resyCookies) {
-    let decoded = cookie.value;
-    try {
-      decoded = decodeURIComponent(cookie.value);
-    } catch {
-      // Keep raw value
+    if (isExactName) {
+      const token = tryExtractTokenFromString(decoded);
+      if (token) {
+        const jwt = inspectJwtExpiry(token, nowMs);
+        candidates.push({
+          token,
+          sourceKind: "cookie",
+          keyName: cookie.name,
+          domain: cookie.domain,
+          isJwt: jwt.isJwt,
+          jwtExpIso: jwt.jwtExpIso,
+          isExpired: jwt.isExpired,
+          priority: jwt.isExpired ? 4 : 1,
+        });
+        continue;
+      }
     }
+
     const cleaned = decoded.trim().replace(/^"|"$/g, "");
     if (isJwtString(cleaned)) {
-      return cleaned;
+      const jwt = inspectJwtExpiry(cleaned, nowMs);
+      candidates.push({
+        token: cleaned,
+        sourceKind: "cookie",
+        keyName: cookie.name,
+        domain: cookie.domain,
+        isJwt: true,
+        jwtExpIso: jwt.jwtExpIso,
+        isExpired: jwt.isExpired,
+        priority: jwt.isExpired ? 4 : 3,
+      });
     }
   }
 
   for (const entry of storageEntries) {
     const lowerKey = entry.key.toLowerCase();
-    if (
-      TOKEN_STORAGE_KEYS.some((k) => lowerKey === k || lowerKey.includes("resy") || lowerKey.includes("auth"))
-    ) {
-      const token = tryExtractTokenFromString(entry.value);
-      if (token) return token;
+    const matchesKey = TOKEN_STORAGE_KEYS.some(
+      (k) => lowerKey === k || lowerKey.includes("resy") || lowerKey.includes("auth"),
+    );
+    if (!matchesKey) continue;
+
+    const token = tryExtractTokenFromString(entry.value);
+    if (!token) continue;
+
+    const jwt = inspectJwtExpiry(token, nowMs);
+    const isExact = EXACT_AUTH_NAMES.has(lowerKey);
+    candidates.push({
+      token,
+      sourceKind: "storage",
+      keyName: entry.key,
+      isJwt: jwt.isJwt,
+      jwtExpIso: jwt.jwtExpIso,
+      isExpired: jwt.isExpired,
+      priority: jwt.isExpired ? 4 : isExact ? 1 : 2,
+    });
+  }
+
+  const byToken = new Map<string, ResyTokenCandidate>();
+  for (const cand of candidates) {
+    const prev = byToken.get(cand.token);
+    if (!prev || cand.priority < prev.priority) {
+      byToken.set(cand.token, cand);
     }
   }
 
-  return undefined;
+  return [...byToken.values()].sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    if (a.isExpired !== b.isExpired) return a.isExpired ? 1 : -1;
+    return 0;
+  });
+}
+
+/**
+ * Pure extraction helper returning the highest-priority token candidate.
+ */
+export function findResyTokenInStorage(
+  cookies: CdpCookieLike[],
+  storageEntries: StorageEntryLike[],
+  nowMs = Date.now(),
+): string | undefined {
+  const ranked = findResyTokenCandidates(cookies, storageEntries, nowMs);
+  return ranked.find((c) => !c.isExpired)?.token ?? ranked[0]?.token;
 }
 
 export interface ResyCdpExtractOptions {
@@ -130,15 +254,18 @@ export interface ResyCdpExtractOptions {
 
 export interface ResyCdpExtractResult {
   token?: string;
+  candidates: ResyTokenCandidate[];
   endpointSource?: CdpEndpointSource;
   foundResyTab: boolean;
   resyCookieCount: number;
+  resyCookieNames: string[];
+  resyStorageKeys: string[];
   error?: string;
 }
 
 /**
  * Connect-only extraction of Resy auth token from a signed-in Chrome session over CDP.
- * Returns structured, secret-free diagnostics alongside any extracted token.
+ * Returns structured, secret-free diagnostics alongside ranked candidates.
  */
 export async function extractResyTokenFromCdpDetailed(
   cdpUrl: string,
@@ -149,6 +276,9 @@ export async function extractResyTokenFromCdpDetailed(
   let endpointSource: CdpEndpointSource | undefined;
   let foundResyTab = false;
   let resyCookieCount = 0;
+  const cookieNamesSet = new Set<string>();
+  const storageKeysSet = new Set<string>();
+  const allCandidates: ResyTokenCandidate[] = [];
 
   try {
     const resolved = await resolveCdpEndpoint(cdpUrl, {
@@ -161,6 +291,9 @@ export async function extractResyTokenFromCdpDetailed(
       const allCookies = await ctx.cookies().catch(() => []);
       const resyCookies = allCookies.filter((c) => c.domain.toLowerCase().includes("resy.com"));
       resyCookieCount += resyCookies.length;
+      for (const c of resyCookies) {
+        cookieNamesSet.add(c.name);
+      }
 
       const storageEntries: StorageEntryLike[] = [];
 
@@ -184,27 +317,31 @@ export async function extractResyTokenFromCdpDetailed(
             }
             return out;
           });
+          for (const e of entries) {
+            storageKeysSet.add(e.key);
+          }
           storageEntries.push(...entries);
         } catch {
           // Ignore unreachable or non-HTTP tabs
         }
       }
 
-      const found = findResyTokenInStorage(resyCookies, storageEntries);
-      if (found) {
-        return {
-          token: found,
-          endpointSource,
-          foundResyTab,
-          resyCookieCount,
-        };
-      }
+      allCandidates.push(...findResyTokenCandidates(resyCookies, storageEntries));
     }
 
+    const deduped = [...new Map(allCandidates.map((c) => [c.token, c])).values()].sort(
+      (a, b) => a.priority - b.priority,
+    );
+    const best = deduped.find((c) => !c.isExpired)?.token ?? deduped[0]?.token;
+
     return {
+      token: best,
+      candidates: deduped,
       endpointSource,
       foundResyTab,
       resyCookieCount,
+      resyCookieNames: [...cookieNamesSet],
+      resyStorageKeys: [...storageKeysSet],
     };
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
@@ -214,9 +351,12 @@ export async function extractResyTokenFromCdpDetailed(
       reason,
     });
     return {
+      candidates: [],
       endpointSource,
       foundResyTab,
       resyCookieCount,
+      resyCookieNames: [...cookieNamesSet],
+      resyStorageKeys: [...storageKeysSet],
       error: reason,
     };
   } finally {

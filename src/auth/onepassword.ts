@@ -117,9 +117,36 @@ export async function writeOnePasswordSecret(
   const runner = options.runner ?? defaultRunner;
   const env = await buildOpEnv(options);
 
-  await runner(
-    opBin,
-    ["item", "edit", parsed.item, "--vault", parsed.vault, `${parsed.field}=${trimmedSecret}`],
-    env,
-  );
+  try {
+    await runner(
+      opBin,
+      ["item", "edit", parsed.item, "--vault", parsed.vault, `${parsed.field}=${trimmedSecret}`],
+      env,
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+    const itemMissing =
+      msg.includes("not found") ||
+      msg.includes("isn't an item") ||
+      msg.includes("could not find");
+    if (!itemMissing) {
+      throw err;
+    }
+
+    await runner(
+      opBin,
+      [
+        "item",
+        "create",
+        "--category",
+        "API Credential",
+        "--title",
+        parsed.item,
+        "--vault",
+        parsed.vault,
+        `${parsed.field}[password]=${trimmedSecret}`,
+      ],
+      env,
+    );
+  }
 }
