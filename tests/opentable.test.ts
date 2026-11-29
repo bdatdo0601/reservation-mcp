@@ -67,34 +67,55 @@ describe("OpenTableAdapter (recorded fixtures)", () => {
     expect(seenHeaders[1]?.["x-csrf-token"]).toBe("live_csrf_789");
   });
 
-  it("parses GraphQL autocomplete, availability, and SSR dining-dashboard", async () => {
-    const cdp = createMockCdp((pathOrUrl) => {
-      if (pathOrUrl.includes("opname=Autocomplete")) {
-        return {
-          status: 200,
-          contentType: "application/json",
-          url: "https://www.opentable.com/dapi/fe/gql?opname=Autocomplete",
-          bodyText: loadFixture("autocomplete.json"),
-        };
-      }
-      if (pathOrUrl.includes("opname=RestaurantsAvailability")) {
-        return {
-          status: 200,
-          contentType: "application/json",
-          url: "https://www.opentable.com/dapi/fe/gql?opname=RestaurantsAvailability",
-          bodyText: loadFixture("availability.json"),
-        };
-      }
-      if (pathOrUrl.includes("/user/dining-dashboard")) {
-        return {
-          status: 200,
-          contentType: "text/html",
-          url: "https://www.opentable.com/user/dining-dashboard",
-          bodyText: loadFixture("dashboard.html"),
-        };
-      }
-      throw new Error(`Unexpected path: ${pathOrUrl}`);
-    });
+  it("parses SSR /s search, JSON-LD fallback, GraphQL autocomplete, availability, and dining-dashboard", async () => {
+    let cachedCsrf: string | undefined;
+    const cdp: OpenTableCdpSession = {
+      async fetchSameOrigin(pathOrUrl) {
+        if (pathOrUrl.startsWith("/s?")) {
+          return {
+            status: 200,
+            contentType: "text/html",
+            url: "https://www.opentable.com/s?term=Balthazar",
+            bodyText: loadFixture("search.html"),
+          };
+        }
+        if (pathOrUrl.includes("opname=Autocomplete")) {
+          return {
+            status: 200,
+            contentType: "application/json",
+            url: "https://www.opentable.com/dapi/fe/gql?opname=Autocomplete",
+            bodyText: loadFixture("autocomplete.json"),
+          };
+        }
+        if (pathOrUrl.includes("opname=RestaurantsAvailability")) {
+          return {
+            status: 200,
+            contentType: "application/json",
+            url: "https://www.opentable.com/dapi/fe/gql?opname=RestaurantsAvailability",
+            bodyText: loadFixture("availability.json"),
+          };
+        }
+        if (pathOrUrl.includes("/user/dining-dashboard")) {
+          return {
+            status: 200,
+            contentType: "text/html",
+            url: "https://www.opentable.com/user/dining-dashboard",
+            bodyText: loadFixture("dashboard.html"),
+          };
+        }
+        throw new Error(`Unexpected path: ${pathOrUrl}`);
+      },
+      async getActiveTabStatus() {
+        return { connected: true, pageUrl: "https://www.opentable.com/" };
+      },
+      async getCsrfToken() {
+        return cachedCsrf;
+      },
+      setCsrfToken(token: string) {
+        cachedCsrf = token;
+      },
+      async close() {},
+    };
 
     const client = new OpenTableClient({
       baseUrl: "https://www.opentable.com",
@@ -117,6 +138,77 @@ describe("OpenTableAdapter (recorded fixtures)", () => {
       cuisine: "French",
       url: "https://www.opentable.com/r/balthazar-new-york",
     });
+    expect(cachedCsrf).toBe("ssr-csrf-token-from-search");
+
+    // Verify JSON-LD fallback when __INITIAL_STATE__ has no restaurants
+    const jsonLdCdp = createMockCdp(() => ({
+      status: 200,
+      contentType: "text/html",
+      url: "https://www.opentable.com/s?term=Balthazar",
+      bodyText: `<html><head><script type="application/ld+json">${JSON.stringify({
+        "@type": "ItemList",
+        itemListElement: [
+          {
+            "@type": "ListItem",
+            item: {
+              "@type": "Restaurant",
+              name: "Balthazar",
+              url: "https://www.opentable.com/r/balthazar-24680",
+              servesCuisine: "French",
+              priceRange: "$$$",
+            },
+          },
+        ],
+      })}</script></head></html>`,
+    }));
+    const jsonLdAdapter = new OpenTableAdapter(
+      new OpenTableClient({
+        baseUrl: "https://www.opentable.com",
+        cdpSession: jsonLdCdp,
+        rateLimiter: new TokenBucketRateLimiter({ maxPerMinute: 30 }),
+      }),
+      "handoff",
+    );
+    const jsonLdResults = await jsonLdAdapter.searchRestaurants({
+      query: "Balthazar",
+      location: "New York",
+    });
+    expect(jsonLdResults[0]).toMatchObject({
+      id: "opentable:24680",
+      name: "Balthazar",
+      cuisine: "French",
+    });
+
+    // Verify GraphQL Autocomplete fallback when SSR page has empty HTML
+    const gqlFallbackCdp = createMockCdp((pathOrUrl) => {
+      if (pathOrUrl.startsWith("/s?")) {
+        return {
+          status: 200,
+          contentType: "text/html",
+          url: "https://www.opentable.com/s?term=Balthazar",
+          bodyText: "<html><body></body></html>",
+        };
+      }
+      return {
+        status: 200,
+        contentType: "application/json",
+        url: "https://www.opentable.com/dapi/fe/gql?opname=Autocomplete",
+        bodyText: loadFixture("autocomplete.json"),
+      };
+    });
+    const gqlFallbackAdapter = new OpenTableAdapter(
+      new OpenTableClient({
+        baseUrl: "https://www.opentable.com",
+        cdpSession: gqlFallbackCdp,
+        rateLimiter: new TokenBucketRateLimiter({ maxPerMinute: 30 }),
+      }),
+      "handoff",
+    );
+    const gqlResults = await gqlFallbackAdapter.searchRestaurants({
+      query: "Balthazar",
+      location: "New York",
+    });
+    expect(gqlResults[0]?.id).toBe("opentable:24680");
 
     const avail = await adapter.checkAvailability({
       rawRestaurantId: "24680",

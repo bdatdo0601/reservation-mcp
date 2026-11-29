@@ -20,6 +20,7 @@ export interface OpenTableCdpSession {
   fetchSameOrigin(pathOrUrl: string, init?: CdpFetchInit): Promise<CdpFetchResult>;
   getActiveTabStatus(): Promise<{ connected: boolean; pageUrl?: string }>;
   getCsrfToken?(): Promise<string | undefined>;
+  setCsrfToken?(token: string): void;
   close(): Promise<void>;
 }
 
@@ -124,6 +125,13 @@ export class PlaywrightCdpSession implements OpenTableCdpSession {
     };
   }
 
+  setCsrfToken(token: string): void {
+    const trimmed = token.trim();
+    if (trimmed) {
+      this.csrfToken = trimmed;
+    }
+  }
+
   async getCsrfToken(): Promise<string | undefined> {
     if (this.csrfToken) {
       return this.csrfToken;
@@ -135,11 +143,32 @@ export class PlaywrightCdpSession implements OpenTableCdpSession {
         const meta = document.querySelector('meta[name="csrf-token"]')?.getAttribute("content");
         if (meta && meta.trim()) return meta.trim();
 
+        const primaryVars = document.getElementById("primary-window-vars")?.textContent;
+        if (primaryVars) {
+          try {
+            const parsed = JSON.parse(primaryVars) as { csrfToken?: unknown };
+            if (typeof parsed.csrfToken === "string" && parsed.csrfToken.trim()) {
+              return parsed.csrfToken.trim();
+            }
+          } catch {
+            // ignore
+          }
+        }
+
         const win = window as unknown as {
-          __INITIAL_STATE__?: { csrfToken?: unknown };
+          __CSRF_TOKEN__?: unknown;
+          __INITIAL_STATE__?: { csrfToken?: unknown; security?: { csrfToken?: unknown } };
+          OT?: { csrfToken?: unknown };
         };
-        if (typeof win.__INITIAL_STATE__?.csrfToken === "string" && win.__INITIAL_STATE__.csrfToken.trim()) {
-          return win.__INITIAL_STATE__.csrfToken.trim();
+        for (const candidate of [
+          win.__CSRF_TOKEN__,
+          win.__INITIAL_STATE__?.csrfToken,
+          win.__INITIAL_STATE__?.security?.csrfToken,
+          win.OT?.csrfToken,
+        ]) {
+          if (typeof candidate === "string" && candidate.trim()) {
+            return candidate.trim();
+          }
         }
 
         const html = document.documentElement?.innerHTML ?? "";

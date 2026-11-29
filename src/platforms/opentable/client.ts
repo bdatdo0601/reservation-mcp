@@ -1,4 +1,4 @@
-import { ReservationError } from "../../errors.js";
+import { logStderr, ReservationError } from "../../errors.js";
 import type { TokenBucketRateLimiter } from "../../rate-limit.js";
 import type { OpenTableCdpSession, CdpFetchResult } from "./cdp.js";
 import {
@@ -36,11 +36,20 @@ export function buildOpenTableBookingUrl(params: {
 
 export function detectChallengeResponse(
   result: CdpFetchResult,
-  options: { expectJson: boolean; bookingUrl?: string },
+  options: { expectJson: boolean; bookingUrl?: string; hasCsrfToken?: boolean },
 ): void {
   const lowerBody = result.bodyText.toLowerCase();
   const lowerType = result.contentType.toLowerCase();
+  const isHtml = lowerType.includes("text/html") || lowerBody.trimStart().startsWith("<");
   const hasChallengeMarker = CHALLENGE_MARKERS.some((marker) => lowerBody.includes(marker));
+  const challengeDetails: Record<string, unknown> = {
+    content_type: result.contentType || "unknown",
+    is_html: isHtml,
+    ...(options.hasCsrfToken !== undefined ? { csrf_present: options.hasCsrfToken } : {}),
+    ...(!isHtml && result.bodyText.trim()
+      ? { body_preview: result.bodyText.trim().slice(0, 160) }
+      : {}),
+  };
 
   if (result.status === 403 || hasChallengeMarker) {
     throw new ReservationError(
@@ -50,6 +59,7 @@ export function detectChallengeResponse(
         platform: "opentable",
         httpStatus: result.status,
         bookingUrl: options.bookingUrl,
+        details: challengeDetails,
       },
     );
   }
@@ -62,6 +72,7 @@ export function detectChallengeResponse(
         platform: "opentable",
         httpStatus: result.status,
         bookingUrl: options.bookingUrl,
+        details: challengeDetails,
       },
     );
   }
@@ -159,16 +170,115 @@ export function extractCsrfTokenFromHtml(html: string): string | undefined {
     return metaMatch[1].trim();
   }
 
+  const windowCsrfMatch = /window\.__CSRF_TOKEN__\s*=\s*["']([^"']+)["']/i.exec(html);
+  if (windowCsrfMatch?.[1]?.trim()) {
+    return windowCsrfMatch[1].trim();
+  }
+
+  const primaryVarsMatch = /<script[^>]+id=["']primary-window-vars["'][^>]*>([\s\S]*?)<\/script>/i.exec(html);
+  if (primaryVarsMatch?.[1]) {
+    try {
+      const vars = JSON.parse(primaryVarsMatch[1]) as Record<string, unknown>;
+      if (typeof vars.csrfToken === "string" && vars.csrfToken.trim()) {
+        return vars.csrfToken.trim();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   const inlineJsonMatch = /["']csrfToken["']\s*:\s*["']([^"']+)["']/i.exec(html);
   if (inlineJsonMatch?.[1]?.trim()) {
     return inlineJsonMatch[1].trim();
   }
 
   const state = extractSsrState(html);
-  if (state && typeof state.csrfToken === "string" && state.csrfToken.trim()) {
-    return state.csrfToken.trim();
+  if (state) {
+    if (typeof state.csrfToken === "string" && state.csrfToken.trim()) {
+      return state.csrfToken.trim();
+    }
+    const sec = state.security;
+    if (sec && typeof sec === "object" && typeof (sec as Record<string, unknown>).csrfToken === "string") {
+      const tok = ((sec as Record<string, unknown>).csrfToken as string).trim();
+      if (tok) return tok;
+    }
   }
   return undefined;
+}
+
+export interface JsonLdRestaurant {
+  rid?: string;
+  name: string;
+  neighborhood?: string;
+  cuisine?: string;
+  priceRange?: string;
+  rating?: number;
+  url?: string;
+}
+
+export function extractJsonLdRestaurants(html: string): JsonLdRestaurant[] {
+  const results: JsonLdRestaurant[] = [];
+  const regex = /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let match: RegExpExecArray | null;
+
+  const pushRestaurant = (obj: Record<string, unknown>) => {
+    const typeVal = String(obj["@type"] ?? "").toLowerCase();
+    if (typeVal !== "restaurant" && typeVal !== "foodestablishment") return;
+    const name = typeof obj.name === "string" ? obj.name.trim() : undefined;
+    if (!name) return;
+
+    const url = typeof obj.url === "string" ? obj.url.trim() : undefined;
+    const ridMatch = url ? /(?:rid=|\/r\/[^?#]*?-)(\d+)(?:[/?#]|$)/.exec(url) : null;
+    const address = obj.address && typeof obj.address === "object" ? (obj.address as Record<string, unknown>) : undefined;
+    const agg = obj.aggregateRating && typeof obj.aggregateRating === "object" ? (obj.aggregateRating as Record<string, unknown>) : undefined;
+    const ratingVal = agg && typeof agg.ratingValue === "number"
+      ? agg.ratingValue
+      : agg && typeof agg.ratingValue === "string"
+        ? Number(agg.ratingValue)
+        : undefined;
+
+    results.push({
+      rid: ridMatch?.[1],
+      name,
+      neighborhood: typeof address?.addressLocality === "string" ? address.addressLocality : undefined,
+      cuisine: Array.isArray(obj.servesCuisine)
+        ? obj.servesCuisine.map(String).join(", ")
+        : typeof obj.servesCuisine === "string"
+          ? obj.servesCuisine
+          : undefined,
+      priceRange: typeof obj.priceRange === "string" ? obj.priceRange : undefined,
+      rating: Number.isFinite(ratingVal) ? ratingVal : undefined,
+      url,
+    });
+  };
+
+  while ((match = regex.exec(html)) !== null) {
+    const raw = match[1]?.trim();
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of items) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        if (String(rec["@type"] ?? "").toLowerCase() === "itemlist" && Array.isArray(rec.itemListElement)) {
+          for (const el of rec.itemListElement) {
+            if (el && typeof el === "object") {
+              const elRec = el as Record<string, unknown>;
+              const inner = elRec.item && typeof elRec.item === "object" ? (elRec.item as Record<string, unknown>) : elRec;
+              pushRestaurant(inner);
+            }
+          }
+        } else {
+          pushRestaurant(rec);
+        }
+      }
+    } catch {
+      // ignore invalid JSON-LD script blocks
+    }
+  }
+
+  return results;
 }
 
 export interface OpenTableAutocompleteItem {
@@ -272,7 +382,18 @@ export class OpenTableClient {
       body,
     });
 
-    detectChallengeResponse(resp, { expectJson: true, bookingUrl });
+    logStderr("info", "OpenTable GraphQL request", {
+      platform: "opentable",
+      operation,
+      status: resp.status,
+      csrf_present: Boolean(csrfToken),
+    });
+
+    detectChallengeResponse(resp, {
+      expectJson: true,
+      bookingUrl,
+      hasCsrfToken: Boolean(csrfToken),
+    });
 
     let parsed: unknown;
     try {
@@ -319,6 +440,11 @@ export class OpenTableClient {
       );
     }
 
+    const extractedCsrf = extractCsrfTokenFromHtml(resp.bodyText);
+    if (extractedCsrf) {
+      this.cdp.setCsrfToken?.(extractedCsrf);
+    }
+
     return {
       url: resp.url,
       html: resp.bodyText,
@@ -347,7 +473,18 @@ export class OpenTableClient {
       body: JSON.stringify(payload),
     });
 
-    detectChallengeResponse(resp, { expectJson: true, bookingUrl });
+    logStderr("info", "OpenTable booking POST", {
+      platform: "opentable",
+      path,
+      status: resp.status,
+      csrf_present: Boolean(csrfToken),
+    });
+
+    detectChallengeResponse(resp, {
+      expectJson: true,
+      bookingUrl,
+      hasCsrfToken: Boolean(csrfToken),
+    });
 
     let parsed: unknown;
     try {
