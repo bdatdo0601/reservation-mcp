@@ -1,0 +1,15 @@
+{
+  "name": "reservations",
+  "transport": "stdio",
+  "command": "/opt/homebrew/bin/node",
+  "args": ["/Users/YOUR_USER/workspace/reservation-mcp/dist/index.js"],
+  "env": {
+    "CHROME_CDP_URL": "http://127.0.0.1:9222",
+    "OPENTABLE_BOOKING_MODE": "handoff",
+    "RESY_AUTH_FROM_CDP": "true",
+    "RESY_AUTH_TOKEN_OP_REF": "op://Fleet-Agent/Resy/auth_token"
+  },
+  "enabled": true,
+  "exposure": "personal_devices",
+  "require_approval_tools": ["confirm_booking", "cancel_reservation"]
+}

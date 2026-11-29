@@ -31,17 +31,30 @@ npm install
 npm run build
 ```
 
-### 2. Configure Resy
+### 2. Configure Resy (Live Multi-Source Auth & Easy Refresh)
 
-Option A — Store your Resy auth token in **macOS Keychain** (recommended on macOS):
+Resy auth is resolved live (with a 5-minute in-memory cache and **automatic one-shot refresh on `401`/`419`**) in this order:
+1. **1Password (`RESY_AUTH_TOKEN_OP_REF`)** — e.g. `op://Fleet-Agent/Resy/auth_token` (uses `OP_SERVICE_ACCOUNT_TOKEN` or `~/.fleet/op-service-account.token` automatically). Updating 1Password takes effect without restarting the MCP server.
+2. **Environment variable (`RESY_AUTH_TOKEN`)**.
+3. **macOS Keychain** (`npm run auth:resy` or `npm run auth:resy:chrome`).
+4. **Signed-in Chrome CDP session (`RESY_AUTH_FROM_CDP=true`, default)** — if you are logged into `https://resy.com` in the Chrome CDP browser, the server extracts the token automatically without manual header copying.
+
+One-command CLI helpers:
 
 ```bash
-npm run auth:resy
+# Extract token from your signed-in Chrome CDP session, verify it, and save to Keychain:
+npm run auth:resy:chrome
+
+# Extract from Chrome CDP and save directly to 1Password (great for Mac mini + Fleet):
+npm run auth:resy -- --from-chrome --op-ref "op://Fleet-Agent/Resy/auth_token"
+
+# Check current Resy token status without printing the secret:
+npm run auth:resy -- --status
 ```
 
-Option B — Pass `RESY_AUTH_TOKEN` via environment variable (takes precedence over Keychain).
+When a token expires later, you **do not need to restart the MCP server**: either re-sign into `resy.com` in Chrome, update 1Password, or run `npm run auth:resy:chrome`, and call `restaurant_health(refresh_auth: true)` (or let the next `401`/`419` auto-refresh once).
 
-To find your `x-resy-auth-token`: log into `resy.com` in Chrome, open DevTools → Network, inspect any `api.resy.com` request, and copy the `x-resy-auth-token` header value. `RESY_API_KEY` defaults to Resy's public web client key and can be overridden via env if needed. Optionally set `RESY_PAYMENT_METHOD_ID` if you have multiple saved cards.
+`RESY_API_KEY` defaults to Resy's public web client key and can be overridden via env if needed. Optionally set `RESY_PAYMENT_METHOD_ID` if you have multiple saved cards.
 
 ### 3. Configure OpenTable (Signed-In Chrome over CDP)
 
@@ -63,6 +76,27 @@ OpenTable runs in **`OPENTABLE_BOOKING_MODE=handoff`** by default:
 ```bash
 npm run smoke:read -- "Carbone" "New York"
 ```
+
+---
+
+## Mac mini + Fleet Always-On Assistant Setup
+
+Run the turnkey Mac mini setup script to install dependencies, build `dist/`, register a persistent GUI-session Chrome CDP LaunchAgent (`127.0.0.1:9222` using `~/.chrome-reservation-mcp`), optionally install the Fleet Assistant skill (`deploy/fleet/SKILL.md`), and print the exact `~/.fleet/assistant.json` config block:
+
+```bash
+git clone https://github.com/bdatdo0601/reservation-mcp.git
+cd reservation-mcp
+npm run setup:mac-mini -- --install-skill
+```
+
+Useful maintenance commands on the Mac mini:
+
+```bash
+npm run setup:mac-mini -- --status      # Verify build, LaunchAgent, Chrome CDP, and `op` CLI
+npm run setup:mac-mini -- --uninstall   # Remove Chrome CDP LaunchAgent
+```
+
+See [deploy/fleet/assistant-mcp.example.json](deploy/fleet/assistant-mcp.example.json) and [deploy/fleet/SKILL.md](deploy/fleet/SKILL.md) for the Fleet Always-On Assistant integration template.
 
 ---
 

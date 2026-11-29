@@ -32,6 +32,12 @@ export function registerHealthTool(server: McpServer, adapters: AdapterMap): voi
           .enum(["resy", "opentable", "all"])
           .default("all")
           .describe("Platform to check: resy, opentable, or all (default)."),
+        refresh_auth: z
+          .boolean()
+          .default(false)
+          .describe(
+            "When true, clears cached auth tokens and re-reads live sources (1Password, Keychain, Chrome CDP) before verifying.",
+          ),
       },
       annotations: {
         readOnlyHint: true,
@@ -39,10 +45,12 @@ export function registerHealthTool(server: McpServer, adapters: AdapterMap): voi
         openWorldHint: true,
       },
     },
-    async ({ platform }) => {
+    async ({ platform, refresh_auth }) => {
       try {
         const targets = resolveTargets(platform);
-        const checks = await Promise.all(targets.map((p) => adapters[p].health()));
+        const checks = await Promise.all(
+          targets.map((p) => adapters[p].health({ refreshAuth: refresh_auth })),
+        );
         return toToolResult({ platforms: checks });
       } catch (err) {
         return toErrorResult(err);

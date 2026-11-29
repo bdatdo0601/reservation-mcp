@@ -24,6 +24,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "auth:resy": "tsx scripts/auth-resy.ts",
+    "auth:resy:chrome": "tsx scripts/auth-resy.ts --from-chrome",
+    "setup:mac-mini": "bash scripts/setup-mac-mini.sh",
     "smoke:read": "tsx scripts/smoke-read.ts"
   },
   "dependencies": {

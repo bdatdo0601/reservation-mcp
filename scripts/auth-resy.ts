@@ -5,6 +5,22 @@ import {
   RESY_KEYCHAIN_ACCOUNT,
   setKeychainSecret,
 } from "../src/auth/keychain.js";
+import { writeOnePasswordSecret } from "../src/auth/onepassword.js";
+import { ResyAuthResolver } from "../src/auth/resy-auth.js";
+import { extractResyTokenFromCdp } from "../src/auth/resy-cdp.js";
+import { loadConfig } from "../src/config.js";
+import { ResyClient } from "../src/platforms/resy/client.js";
+import { TokenBucketRateLimiter } from "../src/rate-limit.js";
+
+function parseFlagValue(args: string[], flag: string): string | undefined {
+  const idx = args.indexOf(flag);
+  if (idx !== -1 && args[idx + 1] && !args[idx + 1]!.startsWith("--")) {
+    return args[idx + 1]!.trim();
+  }
+  const eqPrefix = `${flag}=`;
+  const eqArg = args.find((a) => a.startsWith(eqPrefix));
+  return eqArg ? eqArg.slice(eqPrefix.length).trim() : undefined;
+}
 
 async function readTokenFromStdinOrPrompt(): Promise<string> {
   if (!process.stdin.isTTY) {
@@ -22,7 +38,7 @@ async function readTokenFromStdinOrPrompt(): Promise<string> {
 
   try {
     process.stderr.write(
-      "Paste your Resy x-resy-auth-token (input will be stored in macOS Keychain under service 'reservation-mcp'):\n",
+      "Paste your Resy x-resy-auth-token (never printed back; stored in Keychain or 1Password):\n",
     );
     const token = await rl.question("RESY_AUTH_TOKEN: ");
     return token.trim();
@@ -31,8 +47,40 @@ async function readTokenFromStdinOrPrompt(): Promise<string> {
   }
 }
 
+async function verifyResyToken(token: string, config: ReturnType<typeof loadConfig>): Promise<number> {
+  const client = new ResyClient({
+    baseUrl: config.resyBaseUrl,
+    apiKey: config.resyApiKey,
+    authToken: token,
+    timeoutMs: config.requestTimeoutMs,
+    rateLimiter: new TokenBucketRateLimiter({ maxPerMinute: 10 }),
+    resolveAuth: async () => ({ token, source: "env" }),
+  });
+  const user = await client.getUser();
+  return user.payment_methods?.length ?? 0;
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  const config = loadConfig(process.env, []);
+
+  if (args.includes("--help") || args.includes("-h")) {
+    process.stderr.write(
+      [
+        "Usage: npm run auth:resy -- [options]",
+        "",
+        "Options:",
+        "  --from-chrome             Extract Resy token from signed-in Chrome CDP session",
+        "  --op-ref <op://...>       Save token to 1Password item instead of macOS Keychain",
+        "  --status                  Verify currently resolved Resy token without printing it",
+        "  --clear                   Remove Resy token from macOS Keychain",
+        "  --no-verify               Skip live GET /2/user verification before saving",
+        "",
+      ].join("\n"),
+    );
+    return;
+  }
+
   if (args.includes("--clear")) {
     const deleted = await deleteKeychainSecret(KEYCHAIN_SERVICE, RESY_KEYCHAIN_ACCOUNT);
     process.stderr.write(
@@ -43,10 +91,61 @@ async function main(): Promise<void> {
     return;
   }
 
-  const token = await readTokenFromStdinOrPrompt();
+  if (args.includes("--status")) {
+    const resolver = new ResyAuthResolver({
+      envToken: config.resyAuthToken,
+      opRef: config.resyAuthTokenOpRef,
+      opServiceAccountTokenFile: config.opServiceAccountTokenFile,
+      allowCdpFallback: config.resyAuthFromCdp,
+      chromeCdpUrl: config.chromeCdpUrl,
+    });
+    const resolved = await resolver.resolve({ forceRefresh: true });
+    if (!resolved.token) {
+      process.stderr.write("Resy auth status: NOT_CONFIGURED (no token found).\n");
+      process.exit(1);
+    }
+    const paymentCount = await verifyResyToken(resolved.token, config);
+    process.stderr.write(
+      `Resy auth status: OK (source=${resolved.source}, payment_methods=${paymentCount}, token_len=${resolved.token.length}).\n`,
+    );
+    return;
+  }
+
+  const opRef = parseFlagValue(args, "--op-ref") ?? config.resyAuthTokenOpRef;
+  const fromChrome = args.includes("--from-chrome");
+
+  let token = "";
+  if (fromChrome) {
+    process.stderr.write(`Reading signed-in Resy session from Chrome CDP (${config.chromeCdpUrl})...\n`);
+    token = (await extractResyTokenFromCdp(config.chromeCdpUrl, { timeoutMs: 5_000 })) ?? "";
+    if (!token) {
+      process.stderr.write(
+        "Error: Could not find a Resy auth token in Chrome. Make sure Chrome is running with --remote-debugging-port=9222 and you are signed into https://resy.com.\n",
+      );
+      process.exit(1);
+    }
+  } else {
+    token = await readTokenFromStdinOrPrompt();
+  }
+
   if (!token) {
     process.stderr.write("Error: empty token provided.\n");
     process.exit(1);
+  }
+
+  if (!args.includes("--no-verify")) {
+    const paymentCount = await verifyResyToken(token, config);
+    process.stderr.write(
+      `Verified Resy token against /2/user (${paymentCount} saved payment method${paymentCount === 1 ? "" : "s"}).\n`,
+    );
+  }
+
+  if (opRef) {
+    await writeOnePasswordSecret(opRef, token, {
+      serviceAccountTokenFile: config.opServiceAccountTokenFile,
+    });
+    process.stderr.write(`Updated Resy auth token in 1Password (${opRef}, length=${token.length}).\n`);
+    return;
   }
 
   await setKeychainSecret(KEYCHAIN_SERVICE, RESY_KEYCHAIN_ACCOUNT, token);

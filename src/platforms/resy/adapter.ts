@@ -67,27 +67,34 @@ export class ResyAdapter implements PlatformAdapter {
 
   constructor(private readonly client: ResyClient) {}
 
-  async health(): Promise<PlatformHealth> {
-    const auth = await this.client.resolveAuth();
+  async health(options?: { refreshAuth?: boolean }): Promise<PlatformHealth> {
+    if (options?.refreshAuth) {
+      this.client.invalidateAuth();
+    }
+    const auth = await this.client.resolveAuth(Boolean(options?.refreshAuth));
     if (!auth.token) {
       return {
         platform: "resy",
         configured: false,
         ready: false,
         auth_source: "none",
-        details: "RESY_AUTH_TOKEN not found in env or macOS Keychain. Search works with public API key, but preview/book/list/cancel require an auth token.",
+        details:
+          "Resy auth token not found in 1Password, env, Keychain, or Chrome CDP. Search works with public API key, but preview/book/list/cancel require an auth token.",
+        refresh_hint:
+          "Sign into resy.com in Chrome (with CDP enabled), update RESY_AUTH_TOKEN_OP_REF in 1Password, or run `npm run auth:resy:chrome`.",
         error_code: "NOT_CONFIGURED",
       };
     }
 
     try {
       const user = await this.client.getUser();
+      const refreshedAuth = await this.client.resolveAuth();
       const methodCount = user.payment_methods?.length ?? 0;
       return {
         platform: "resy",
         configured: true,
         ready: true,
-        auth_source: auth.source,
+        auth_source: refreshedAuth.source,
         details: `Resy session verified (${methodCount} saved payment method${methodCount === 1 ? "" : "s"}).`,
       };
     } catch (err) {
@@ -98,6 +105,8 @@ export class ResyAdapter implements PlatformAdapter {
         ready: false,
         auth_source: auth.source,
         details: err instanceof Error ? err.message : "Resy health check failed.",
+        refresh_hint:
+          "Sign into resy.com in Mac mini Chrome, update 1Password item, or run `npm run auth:resy:chrome` then call restaurant_health(refresh_auth: true).",
         error_code: code,
       };
     }

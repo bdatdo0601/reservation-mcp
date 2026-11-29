@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { AppConfig } from "./config.js";
+import { ResyAuthResolver } from "./auth/resy-auth.js";
 import { logStderr } from "./errors.js";
 import { OpenTableAdapter } from "./platforms/opentable/adapter.js";
 import { PlaywrightCdpSession, type OpenTableCdpSession } from "./platforms/opentable/cdp.js";
@@ -41,6 +42,15 @@ export function createRuntimeDeps(
     ttlMs: config.previewTtlMs,
   });
 
+  const resyAuthResolver = new ResyAuthResolver({
+    envToken: config.resyAuthToken,
+    opRef: config.resyAuthTokenOpRef,
+    opServiceAccountTokenFile: config.opServiceAccountTokenFile,
+    allowCdpFallback: config.resyAuthFromCdp,
+    chromeCdpUrl: config.chromeCdpUrl,
+    cacheTtlMs: config.resyAuthCacheTtlMs,
+  });
+
   const resyClient = new ResyClient({
     baseUrl: config.resyBaseUrl,
     apiKey: config.resyApiKey,
@@ -48,6 +58,7 @@ export function createRuntimeDeps(
     paymentMethodId: config.resyPaymentMethodId,
     timeoutMs: config.requestTimeoutMs,
     rateLimiter,
+    authResolver: resyAuthResolver,
     fetchImpl: overrides.resyFetch,
   });
 

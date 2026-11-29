@@ -1,6 +1,7 @@
 import { logStderr, ReservationError } from "../../errors.js";
 import type { TokenBucketRateLimiter } from "../../rate-limit.js";
 import { resolveResyAuthToken } from "../../auth/keychain.js";
+import type { ResyAuthResolver, ResolvedResyAuth } from "../../auth/resy-auth.js";
 
 export const RESY_USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -193,6 +194,7 @@ export interface ResyClientOptions {
   timeoutMs: number;
   rateLimiter: TokenBucketRateLimiter;
   fetchImpl?: typeof fetch;
+  authResolver?: ResyAuthResolver;
   resolveAuth?: () => Promise<{ token?: string; source: "env" | "keychain" | "none" }>;
 }
 
@@ -205,7 +207,8 @@ export class ResyClient {
   private readonly timeoutMs: number;
   private readonly rateLimiter: TokenBucketRateLimiter;
   private readonly fetchImpl: typeof fetch;
-  private readonly resolveAuthFn: () => Promise<{ token?: string; source: "env" | "keychain" | "none" }>;
+  private readonly authResolver?: ResyAuthResolver;
+  private readonly resolveAuthFn: () => Promise<ResolvedResyAuth>;
 
   constructor(options: ResyClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
@@ -216,15 +219,24 @@ export class ResyClient {
     this.timeoutMs = options.timeoutMs;
     this.rateLimiter = options.rateLimiter;
     this.fetchImpl = options.fetchImpl ?? fetch;
-    this.resolveAuthFn =
-      options.resolveAuth ?? (() => resolveResyAuthToken(this.authTokenOverride));
+    this.authResolver = options.authResolver;
+    this.resolveAuthFn = options.authResolver
+      ? () => options.authResolver!.resolve()
+      : (options.resolveAuth ?? (() => resolveResyAuthToken(this.authTokenOverride)));
   }
 
   getConfiguredPaymentMethodId(): string | undefined {
     return this.paymentMethodId;
   }
 
-  async resolveAuth(): Promise<{ token?: string; source: "env" | "keychain" | "none" }> {
+  invalidateAuth(): void {
+    this.authResolver?.invalidate();
+  }
+
+  async resolveAuth(forceRefresh = false): Promise<ResolvedResyAuth> {
+    if (this.authResolver) {
+      return this.authResolver.resolve({ forceRefresh });
+    }
     return this.resolveAuthFn();
   }
 
@@ -271,6 +283,21 @@ export class ResyClient {
       ? await this.requireAuthToken()
       : (await this.resolveAuthFn()).token;
 
+    return this.executeWithOptionalRefresh<T>(method, url, options, auth, false);
+  }
+
+  private async executeWithOptionalRefresh<T>(
+    method: "GET" | "POST" | "DELETE",
+    url: URL,
+    options: {
+      query?: Record<string, string | number | undefined>;
+      formBody?: Record<string, string>;
+      requireAuth?: boolean;
+      slotOperation?: boolean;
+    },
+    auth: string | undefined,
+    hasRetriedAuth: boolean,
+  ): Promise<T> {
     const headers: Record<string, string> = {
       Authorization: `ResyAPI api_key="${this.apiKey}"`,
       Origin: "https://resy.com",
@@ -331,6 +358,18 @@ export class ResyClient {
       );
     }
 
+    if ((response.status === 401 || response.status === 419) && !hasRetriedAuth && auth && this.authResolver) {
+      const refreshed = await this.authResolver.refreshAfterAuthFailure(auth);
+      if (refreshed?.token) {
+        logStderr("info", "Refreshed Resy auth token after 401/419; retrying request once", {
+          platform: "resy",
+          source: refreshed.source,
+        });
+        this.rateLimiter.consumeOrThrow("resy");
+        return this.executeWithOptionalRefresh<T>(method, url, options, refreshed.token, true);
+      }
+    }
+
     const text = await response.text();
     let parsed: unknown;
     try {
@@ -343,7 +382,7 @@ export class ResyClient {
       if (response.status === 401 || response.status === 419) {
         throw new ReservationError(
           "AUTH_EXPIRED",
-          "Resy authentication token is invalid or expired. Refresh RESY_AUTH_TOKEN or run `npm run auth:resy`.",
+          "Resy authentication token is invalid or expired. Sign into resy.com in Chrome, update 1Password, or run `npm run auth:resy:chrome`, then call restaurant_health(refresh_auth: true).",
           { platform: "resy", httpStatus: response.status },
         );
       }

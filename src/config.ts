@@ -10,6 +10,10 @@ export const DEFAULT_RESY_PUBLIC_API_KEY =
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 
+const booleanFlagSchema = z
+  .enum(["true", "false", "1", "0"])
+  .transform((v) => v === "true" || v === "1");
+
 const envSchema = z.object({
   MCP_TRANSPORT: z.enum(["stdio", "http"]).default("stdio"),
   MCP_HTTP_HOST: z.string().default("127.0.0.1"),
@@ -18,8 +22,13 @@ const envSchema = z.object({
 
   RESY_API_KEY: z.string().optional(),
   RESY_AUTH_TOKEN: z.string().optional(),
+  RESY_AUTH_TOKEN_OP_REF: z.string().optional(),
+  RESY_AUTH_FROM_CDP: booleanFlagSchema.default("true"),
+  RESY_AUTH_CACHE_TTL_MS: z.coerce.number().int().min(5_000).max(3_600_000).default(300_000),
   RESY_PAYMENT_METHOD_ID: z.string().optional(),
   RESY_BASE_URL: z.string().url().default("https://api.resy.com"),
+
+  OP_SERVICE_ACCOUNT_TOKEN_FILE: z.string().optional(),
 
   CHROME_CDP_URL: z.string().url().default("http://127.0.0.1:9222"),
   OPENTABLE_BASE_URL: z.string().url().default("https://www.opentable.com"),
@@ -38,8 +47,12 @@ export interface AppConfig {
   resyApiKey: string;
   resyApiKeySource: "env" | "default";
   resyAuthToken?: string;
+  resyAuthTokenOpRef?: string;
+  resyAuthFromCdp: boolean;
+  resyAuthCacheTtlMs: number;
   resyPaymentMethodId?: string;
   resyBaseUrl: string;
+  opServiceAccountTokenFile?: string;
   chromeCdpUrl: string;
   openTableBaseUrl: string;
   openTableBookingMode: "handoff" | "cdp";
@@ -88,8 +101,12 @@ export function loadConfig(
     resyApiKey: customResyKey || DEFAULT_RESY_PUBLIC_API_KEY,
     resyApiKeySource: customResyKey ? "env" : "default",
     resyAuthToken: data.RESY_AUTH_TOKEN?.trim() || undefined,
+    resyAuthTokenOpRef: data.RESY_AUTH_TOKEN_OP_REF?.trim() || undefined,
+    resyAuthFromCdp: data.RESY_AUTH_FROM_CDP,
+    resyAuthCacheTtlMs: data.RESY_AUTH_CACHE_TTL_MS,
     resyPaymentMethodId: data.RESY_PAYMENT_METHOD_ID?.trim() || undefined,
     resyBaseUrl: data.RESY_BASE_URL.replace(/\/+$/, ""),
+    opServiceAccountTokenFile: data.OP_SERVICE_ACCOUNT_TOKEN_FILE?.trim() || undefined,
     chromeCdpUrl: data.CHROME_CDP_URL.replace(/\/+$/, ""),
     openTableBaseUrl: data.OPENTABLE_BASE_URL.replace(/\/+$/, ""),
     openTableBookingMode: data.OPENTABLE_BOOKING_MODE,

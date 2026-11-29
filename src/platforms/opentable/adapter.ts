@@ -121,7 +121,7 @@ export class OpenTableAdapter implements PlatformAdapter {
     private readonly bookingMode: "handoff" | "cdp",
   ) {}
 
-  async health(): Promise<PlatformHealth> {
+  async health(_options?: { refreshAuth?: boolean }): Promise<PlatformHealth> {
     try {
       const status = await this.client.checkCdpHealth();
       return {
@@ -131,7 +131,12 @@ export class OpenTableAdapter implements PlatformAdapter {
         auth_source: "chrome_cdp",
         booking_mode: this.bookingMode,
         details: status.details,
-        ...(status.signedIn ? {} : { error_code: "AUTH_EXPIRED" }),
+        ...(status.signedIn
+          ? {}
+          : {
+              error_code: "AUTH_EXPIRED",
+              refresh_hint: "Sign into https://www.opentable.com in the Mac mini Chrome CDP window.",
+            }),
       };
     } catch (err) {
       const code = err instanceof ReservationError ? err.code : "CDP_UNAVAILABLE";
@@ -142,6 +147,8 @@ export class OpenTableAdapter implements PlatformAdapter {
         auth_source: "chrome_cdp",
         booking_mode: this.bookingMode,
         details: err instanceof Error ? err.message : "OpenTable CDP check failed.",
+        refresh_hint:
+          "Ensure Chrome is running on CHROME_CDP_URL (`npm run setup:mac-mini`) and signed into opentable.com.",
         error_code: code,
       };
     }

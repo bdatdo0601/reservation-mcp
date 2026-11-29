@@ -132,6 +132,7 @@ export interface PlatformHealth {
   auth_source?: string;
   booking_mode?: string;
   details: string;
+  refresh_hint?: string;
   error_code?: string;
 }
 
@@ -158,7 +159,7 @@ export interface PreviewInput {
 
 export interface PlatformAdapter {
   readonly platform: Platform;
-  health(): Promise<PlatformHealth>;
+  health(options?: { refreshAuth?: boolean }): Promise<PlatformHealth>;
   searchRestaurants(input: SearchInput): Promise<Restaurant[]>;
   checkAvailability(input: AvailabilityInput): Promise<{
     restaurant_name?: string;

@@ -126,6 +126,17 @@ describe("MCP Server end-to-end integration", () => {
         "search_restaurants",
       ]);
 
+      // Health check with refresh_auth: true returns platform statuses + refresh hints
+      const healthResp = await client.callTool({
+        name: "restaurant_health",
+        arguments: { platform: "all", refresh_auth: true },
+      });
+      const healthJson = parseToolJson(healthResp);
+      expect(healthJson.platforms).toHaveLength(2);
+      expect(healthJson.platforms[0].ready).toBe(true);
+      expect(healthJson.platforms[1].ready).toBe(false);
+      expect(healthJson.platforms[1].refresh_hint).toBeDefined();
+
       // Search succeeds partially even when OpenTable CDP is down
       const searchResp = await client.callTool({
         name: "search_restaurants",
