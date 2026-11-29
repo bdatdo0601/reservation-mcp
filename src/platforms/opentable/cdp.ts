@@ -422,14 +422,21 @@ export class PlaywrightCdpSession implements OpenTableCdpSession {
           const seenKeys = new Set<string>();
 
           const cards = Array.from(
-            document.querySelectorAll('[data-rid], [data-test*="restaurant-card"], a[href*="/r/"]'),
+            document.querySelectorAll(
+              '[data-rid], [data-restaurant-id], [data-test*="restaurant-card"], a[href*="/r/"], a[href*="/restaurant/profile/"]',
+            ),
           );
           for (const el of cards) {
-            const linkEl = el.tagName === "A" ? (el as HTMLAnchorElement) : el.querySelector('a[href*="/r/"]');
+            const linkEl =
+              el.tagName === "A"
+                ? (el as HTMLAnchorElement)
+                : el.querySelector('a[href*="/r/"], a[href*="/restaurant/profile/"]');
             const href = (linkEl as HTMLAnchorElement | null)?.getAttribute("href") ?? undefined;
             const ridAttr =
               el.getAttribute("data-rid") ??
-              el.closest("[data-rid]")?.getAttribute("data-rid") ??
+              el.getAttribute("data-restaurant-id") ??
+              el.closest("[data-rid], [data-restaurant-id]")?.getAttribute("data-rid") ??
+              el.closest("[data-restaurant-id]")?.getAttribute("data-restaurant-id") ??
               undefined;
             const heading =
               el.querySelector("h2, h3, [data-test*='restaurant-name']")?.textContent?.trim() ??

@@ -34,6 +34,12 @@ export function registerSearchTool(server: McpServer, adapters: AdapterMap): voi
           .max(20)
           .optional()
           .describe("Optional party size (1-20)."),
+        radius_miles: z
+          .number()
+          .min(1)
+          .max(50)
+          .optional()
+          .describe("Optional search radius in miles around location (1-50, default 15)."),
       },
       annotations: {
         readOnlyHint: true,
@@ -41,7 +47,7 @@ export function registerSearchTool(server: McpServer, adapters: AdapterMap): voi
         openWorldHint: true,
       },
     },
-    async ({ query, location, platform, date, party_size }) => {
+    async ({ query, location, platform, date, party_size, radius_miles }) => {
       try {
         const targets = resolveTargets(platform);
         const settled = await Promise.allSettled(
@@ -51,6 +57,7 @@ export function registerSearchTool(server: McpServer, adapters: AdapterMap): voi
               location,
               date,
               partySize: party_size,
+              radiusMiles: radius_miles,
             }),
           ),
         );

@@ -217,9 +217,10 @@ export class OpenTableAdapter implements PlatformAdapter {
   }
 
   async searchRestaurants(input: SearchInput): Promise<Restaurant[]> {
-    const queryText = input.location
+    const rawQueryText = input.location
       ? `${input.query} ${input.location}`.trim()
       : input.query;
+    const queryText = rawQueryText.replace(/,/g, " ").replace(/\s+/g, " ").trim();
 
     const searchParams = new URLSearchParams({
       term: queryText,
@@ -283,7 +284,8 @@ export class OpenTableAdapter implements PlatformAdapter {
         ssrPath,
         {
           matchGqlOps: ["MultiSearch", "RestaurantsSearch", "Autocomplete"],
-          waitSelector: 'a[href*="/r/"], [data-rid]',
+          waitSelector:
+            'a[href*="/r/"], a[href*="/restaurant/profile/"], [data-rid], [data-restaurant-id]',
         },
         bookingUrl,
       );

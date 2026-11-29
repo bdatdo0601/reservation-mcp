@@ -141,6 +141,7 @@ export interface SearchInput {
   location: string;
   date?: string;
   partySize?: number;
+  radiusMiles?: number;
 }
 
 export interface AvailabilityInput {

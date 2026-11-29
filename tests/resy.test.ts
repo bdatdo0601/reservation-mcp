@@ -65,17 +65,38 @@ describe("ResyAdapter (recorded fixtures)", () => {
       rating: 4.8,
     });
 
-    // Matched NJ metro city sends local coordinates + 24,140m radius
+    // Matched NJ metro city sends local coordinates + 24,140m radius (and honors radiusMiles)
     const weehawkenAdapter = createAdapter((_url, init) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as {
         geo?: { latitude: number; longitude: number; radius: number };
         query?: string;
       };
-      expect(body.geo).toEqual({ latitude: 40.7695, longitude: -74.0204, radius: 24_140 });
+      expect(body.geo).toEqual({ latitude: 40.7695, longitude: -74.0204, radius: 40_234 });
       expect(body.query).toBe("hot pot");
       return new Response(JSON.stringify(loadFixture("venuesearch.json")), { status: 200 });
     });
-    await weehawkenAdapter.searchRestaurants({ query: "hot pot", location: "Weehawken NJ" });
+    await weehawkenAdapter.searchRestaurants({
+      query: "hot pot",
+      location: "Weehawken NJ",
+      radiusMiles: 25,
+    });
+
+    // Compound word zero-hit fallback: "hotpot" -> "hot pot"
+    const seenQueries: string[] = [];
+    const fallbackAdapter = createAdapter((_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+      seenQueries.push(body.query ?? "");
+      if (body.query === "hotpot") {
+        return new Response(JSON.stringify({ search: { hits: [] } }), { status: 200 });
+      }
+      return new Response(JSON.stringify(loadFixture("venuesearch.json")), { status: 200 });
+    });
+    const fallbackHits = await fallbackAdapter.searchRestaurants({
+      query: "hotpot",
+      location: "Weehawken NJ",
+    });
+    expect(seenQueries).toEqual(["hotpot", "hot pot"]);
+    expect(fallbackHits).toHaveLength(1);
 
     // Unknown town omits geo and appends location to query instead of defaulting to Manhattan
     const unknownCityAdapter = createAdapter((_url, init) => {

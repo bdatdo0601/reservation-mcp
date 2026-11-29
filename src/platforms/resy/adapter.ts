@@ -66,6 +66,27 @@ function defaultSearchDate(): string {
   return d.toISOString().slice(0, 10);
 }
 
+const COMPOUND_QUERY_VARIANTS: Record<string, string> = {
+  hotpot: "hot pot",
+  dimsum: "dim sum",
+  kbbq: "korean bbq",
+  koreanbbq: "korean bbq",
+  icecream: "ice cream",
+};
+
+function expandCompoundQuery(query: string): string | undefined {
+  let changed = false;
+  const expanded = query.replace(/\b([a-zA-Z]+)\b/g, (word) => {
+    const replacement = COMPOUND_QUERY_VARIANTS[word.toLowerCase()];
+    if (replacement) {
+      changed = true;
+      return replacement;
+    }
+    return word;
+  });
+  return changed ? expanded : undefined;
+}
+
 export class ResyAdapter implements PlatformAdapter {
   readonly platform = "resy" as const;
 
@@ -118,24 +139,37 @@ export class ResyAdapter implements PlatformAdapter {
 
   async searchRestaurants(input: SearchInput): Promise<Restaurant[]> {
     const coords = resolveLocationCoordinatesDetailed(input.location);
-    const data = await this.client.searchVenues(
-      coords.matched
-        ? {
-            lat: coords.lat,
-            lng: coords.lng,
-            radiusMeters: 24_140,
-            day: input.date,
-            partySize: input.partySize ?? 2,
-            query: input.query,
-          }
-        : {
-            day: input.date,
-            partySize: input.partySize ?? 2,
-            query: `${input.query} ${input.location}`.trim(),
-          },
-    );
+    const radiusMeters = Math.round((input.radiusMiles ?? 15) * 1609.34);
 
-    const hits = data.search?.hits ?? [];
+    const runSearch = async (queryText: string) =>
+      this.client.searchVenues(
+        coords.matched
+          ? {
+              lat: coords.lat,
+              lng: coords.lng,
+              radiusMeters,
+              day: input.date,
+              partySize: input.partySize ?? 2,
+              query: queryText,
+            }
+          : {
+              day: input.date,
+              partySize: input.partySize ?? 2,
+              query: `${queryText} ${input.location}`.trim(),
+            },
+      );
+
+    let data = await runSearch(input.query);
+    let hits = data.search?.hits ?? [];
+
+    if (hits.length === 0) {
+      const spacedVariant = expandCompoundQuery(input.query);
+      if (spacedVariant) {
+        data = await runSearch(spacedVariant);
+        hits = data.search?.hits ?? [];
+      }
+    }
+
     const out: Restaurant[] = [];
 
     for (const hit of hits) {
